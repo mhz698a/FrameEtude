@@ -9,7 +9,6 @@ from pathlib import Path, PurePosixPath
 from typing import TypedDict
 from urllib.parse import quote, unquote
 
-import config
 from year_planner_inventory import find_master_folder
 
 
@@ -153,7 +152,7 @@ def preserve_planner_section(
 
 
 def _validate_relative_path(value: str) -> str:
-    path_text = unquote(str(value)).replace("\\", "/")
+    path_text = str(value).replace("\\", "/")
     path = PurePosixPath(path_text)
     if (
         not path_text
@@ -171,7 +170,7 @@ def _encode_path(value: str) -> str:
 
 
 def _decode_code_item(match: re.Match[str]) -> str:
-    return _validate_relative_path(match.group(2))
+    return _validate_relative_path(unquote(match.group(2)))
 
 
 def _validate_day(day: str, year: str) -> str:
