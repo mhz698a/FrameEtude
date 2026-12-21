@@ -120,23 +120,23 @@ def merge_planner_section(markdown: str, section: str) -> str:
     Replace only the marked planner section, or append it when absent.
     All Markdown outside the markers remains unchanged.
     """
+    newline = "\r\n" if "\r\n" in markdown else "\n"
+    normalized_section = section.replace("\r\n", "\n").replace("\n", newline)
     bounds = _find_managed_section(markdown)
     if bounds is not None:
         start, end = bounds
-        return markdown[:start] + section + markdown[end:]
+        return markdown[:start] + normalized_section + markdown[end:]
 
     if not markdown:
-        return section + "\n"
+        return normalized_section + newline
 
-    newline = "\r\n" if "\r\n" in markdown else "\n"
     if markdown.endswith(newline * 2):
         separator = ""
     elif markdown.endswith(newline):
         separator = newline
     else:
         separator = newline * 2
-    return markdown + separator + section.replace("\n", newline) + newline
-
+    return markdown + separator + normalized_section + newline
 
 def preserve_planner_section(
     generated_markdown: str,
@@ -146,10 +146,7 @@ def preserve_planner_section(
     section = extract_planner_section(previous_markdown)
     if section is None:
         return generated_markdown
-    newline = "\r\n" if "\r\n" in generated_markdown else "\n"
-    section = section.replace("\r\n", "\n").replace("\n", newline)
     return merge_planner_section(generated_markdown, section)
-
 
 def _validate_relative_path(value: str) -> str:
     path_text = str(value).replace("\\", "/")
@@ -373,8 +370,6 @@ def save_year_plan(
     else:
         markdown = f"# The Year {year_text}\n"
 
-    newline = "\r\n" if "\r\n" in markdown else "\n"
-    section = section.replace("\n", newline)
     updated_markdown = merge_planner_section(markdown, section)
 
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
