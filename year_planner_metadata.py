@@ -141,6 +141,27 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
         }
 
     def run(self) -> None:
+        """Always notify the UI, even if scanning fails unexpectedly."""
+        try:
+            self._run_sync()
+        except Exception as error:
+            self.completed.emit(
+                {
+                    "updated": [],
+                    "unchanged": [],
+                    "unsupported": [],
+                    "missing": [],
+                    "blocked": [],
+                    "failed": [
+                        {
+                            "path": "",
+                            "reason": f"Error inesperado al sincronizar After of...: {error}",
+                        }
+                    ],
+                }
+            )
+
+    def _run_sync(self) -> None:
         report: dict[str, list[dict[str, str]]] = {
             "updated": [],
             "unchanged": [],
