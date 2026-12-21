@@ -131,6 +131,14 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self.horizontalHeader().setVisible(True)
 
         self.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._edit_cell_shortcut = QtGui.QShortcut(
+            QtGui.QKeySequence(QtCore.Qt.Key.Key_F2),
+            self,
+        )
+        self._edit_cell_shortcut.setContext(
+            QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+        self._edit_cell_shortcut.activated.connect(self.edit_current_cell)
         self.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectItems)
         self.setAlternatingRowColors(True)
