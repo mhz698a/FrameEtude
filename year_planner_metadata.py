@@ -195,6 +195,11 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
         def record_walk_error(error: OSError) -> None:
             walk_errors.append(error)
 
+        self.progress.emit(
+            0,
+            max(1, len(current_links)),
+            "Buscando archivos MP4/M4V en master...",
+        )
         files = _collect_mp4_files(master, record_walk_error)
 
         for relative_path in current_links:
