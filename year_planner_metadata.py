@@ -50,6 +50,8 @@ def _resolve_master_file(master_path: str | Path, relative_path: str) -> Path:
 
     master = Path(master_path).expanduser().resolve()
     candidate = master.joinpath(*relative.parts)
+    if candidate.is_symlink():
+        raise ValueError(f"No se sincronizan rutas simbólicas: {relative_path!r}")
     resolved = candidate.resolve(strict=False)
     try:
         resolved.relative_to(master)
@@ -136,7 +138,7 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
                     self.progress.emit(index, total, display_path)
                     continue
 
-                if not path.is_file() or path.is_symlink():
+                if not path.is_file():
                     report["missing"].append(
                         {
                             "path": display_path,
