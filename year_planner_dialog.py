@@ -175,9 +175,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.remove_button.clicked.connect(self.remove_selected_from_plan)
         plan_column.addWidget(self.remove_button)
 
-        columns.addLayout(available_column, 1)
+        columns.addLayout(available_column, 100)
         columns.addLayout(middle_column)
-        columns.addLayout(plan_column, 1.35)
+        columns.addLayout(plan_column, 135)
         root.addLayout(columns, 1)
 
         self.status_label = QtWidgets.QLabel(
