@@ -14,7 +14,7 @@ DATE_ROLE = PATH_ROLE + 2
 
 
 class YearPlannerDialog(QtWidgets.QDialog):
-    """Session-only annual planner with date assignment and per-day ordering."""
+    """Annual planner with Markdown persistence, date assignment and ordering."""
 
     def __init__(self, year: str, parent=None):
         super().__init__(parent)
@@ -176,8 +176,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         root.addLayout(columns, 1)
 
         self.status_label = QtWidgets.QLabel(
-            "La selección y la programación son temporales. "
-            "El guardado en The_Year_{year}.md llegará en la etapa 5."
+            "El plan se guarda en The_Year_{year}.md dentro de la carpeta wroad."
         )
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color: #aaaaaa;")
@@ -205,6 +204,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             )
             self.status_label.setText(str(error))
             self.available_list.setEnabled(False)
+            self.save_button.setEnabled(False)
             self._update_buttons()
             return
 
