@@ -1,18 +1,17 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path, PurePosixPath
 
 from PyQt6 import QtCore
 
-from metadata_edit_lib import (
-    comment_display_value,
-    comment_status_from_path,
-    save_mp4_updates,
-)
+from metadata_edit_lib import comment_status_from_path, save_mp4_updates
 
 
 MP4_METADATA_EXTENSIONS = frozenset({".mp4", ".m4v"})
+PLANNER_OWNERSHIP_KEY = "_planner_after_of_episode"
+PLANNER_OWNERSHIP_VALUE = "1"
 
 
 def build_predecessor_map(
@@ -39,10 +38,12 @@ def build_predecessor_map(
 
 
 def _resolve_master_file(master_path: str | Path, relative_path: str) -> Path:
-    relative = PurePosixPath(str(relative_path).replace("\\", "/"))
+    relative_text = str(relative_path).replace("\\", "/")
+    relative = PurePosixPath(relative_text)
     if (
         not relative.parts
         or relative.is_absolute()
+        or relative_text.startswith("//")
         or any(part in {"", ".", ".."} for part in relative.parts)
         or ":" in relative.parts[0]
     ):
@@ -62,8 +63,67 @@ def _resolve_master_file(master_path: str | Path, relative_path: str) -> Path:
     return resolved
 
 
+def _comment_payload(status: str, raw_comment: str) -> dict[str, object]:
+    if status != "ours":
+        return {}
+    value = json.loads(raw_comment)
+    if not isinstance(value, dict):
+        return {}
+    return value
+
+
+def _stored_text(payload: dict[str, object], key: str) -> str:
+    value = payload.get(key, "")
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else ""
+    return str(value).strip()
+
+
+def _collect_mp4_files(
+    master_path: Path,
+    on_error,
+) -> dict[str, Path]:
+    files: dict[str, Path] = {}
+    for current_dir, directory_names, filenames in os.walk(
+        master_path,
+        topdown=True,
+        onerror=on_error,
+        followlinks=False,
+    ):
+        current = Path(current_dir)
+        directory_names[:] = sorted(
+            (
+                name
+                for name in directory_names
+                if not (current / name).is_symlink()
+            ),
+            key=str.casefold,
+        )
+        for filename in filenames:
+            candidate = current / filename
+            if candidate.suffix.lower() not in MP4_METADATA_EXTENSIONS:
+                continue
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            try:
+                relative_path = candidate.relative_to(master_path).as_posix()
+                _resolve_master_file(master_path, relative_path)
+            except Exception:
+                continue
+            files[relative_path] = candidate
+    return files
+
+
 class YearPlannerMetadataSyncThread(QtCore.QThread):
-    """Synchronize after_of_episode tags without blocking the planner UI."""
+    """
+    Reconcile After of... for the complete annual master folder.
+
+    The hidden ownership key lets later saves remove only links managed by
+    the planner, even after FrameEtude has been closed and reopened. Manual
+    edits through the existing metadata editor clear that ownership key.
+    """
 
     progress = QtCore.pyqtSignal(int, int, str)
     completed = QtCore.pyqtSignal(object)
@@ -71,15 +131,11 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
     def __init__(
         self,
         master_path: str,
-        previous_schedule: dict[str, list[str]],
         current_schedule: dict[str, list[str]],
         parent=None,
     ):
         super().__init__(parent)
         self.master_path = master_path
-        self.previous_schedule = {
-            day: list(paths) for day, paths in previous_schedule.items()
-        }
         self.current_schedule = {
             day: list(paths) for day, paths in current_schedule.items()
         }
@@ -91,111 +147,129 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
             "unsupported": [],
             "missing": [],
             "blocked": [],
-            "preserved": [],
             "failed": [],
         }
 
         try:
             current_links = build_predecessor_map(self.current_schedule)
-            previous_links = build_predecessor_map(self.previous_schedule)
+            master = Path(self.master_path).expanduser().resolve()
+            if not master.is_dir():
+                raise FileNotFoundError(f"No existe la carpeta master: {master}")
         except Exception as error:
-            report["failed"].append(
-                {"path": "", "reason": str(error)}
-            )
+            report["failed"].append({"path": "", "reason": str(error)})
             self.completed.emit(report)
             return
 
-        operations: list[tuple[str, str, str | None]] = []
-        for relative_path, predecessor in current_links.items():
-            operations.append((relative_path, predecessor, None))
+        for relative_path in current_links:
+            if Path(relative_path).suffix.lower() not in MP4_METADATA_EXTENSIONS:
+                report["unsupported"].append(
+                    {
+                        "path": relative_path,
+                        "reason": "El archivo no es MP4/M4V; no admite este campo.",
+                    }
+                )
 
-        current_paths = set(current_links)
-        for relative_path, old_predecessor in previous_links.items():
-            if relative_path in current_paths or not old_predecessor:
+        walk_errors: list[OSError] = []
+
+        def record_walk_error(error: OSError) -> None:
+            walk_errors.append(error)
+
+        files = _collect_mp4_files(master, record_walk_error)
+
+        for relative_path in current_links:
+            if Path(relative_path).suffix.lower() not in MP4_METADATA_EXTENSIONS:
                 continue
-            # Clear a removed/unassigned link only if the tag still contains
-            # the value previously written by the planner. Manual changes win.
-            operations.append((relative_path, "", old_predecessor))
+            if relative_path not in files:
+                report["missing"].append(
+                    {
+                        "path": relative_path,
+                        "reason": "El MP4/M4V no existe o no es accesible dentro de master.",
+                    }
+                )
 
-        total = len(operations)
-        if total == 0:
-            self.completed.emit(report)
-            return
+        for error in walk_errors:
+            report["failed"].append(
+                {
+                    "path": str(error.filename or master),
+                    "reason": str(error),
+                }
+            )
 
-        for index, (relative_path, desired_value, expected_old) in enumerate(
-            operations, start=1
+        total = max(
+            1,
+            len(files)
+            + len(report["unsupported"])
+            + len(report["missing"]),
+        )
+        progress_index = 0
+
+        for item in report["unsupported"] + report["missing"]:
+            progress_index += 1
+            self.progress.emit(progress_index, total, item["path"])
+
+        for relative_path, path in sorted(
+            files.items(), key=lambda item: item[0].casefold()
         ):
-            display_path = relative_path
+            progress_index += 1
             try:
-                path = _resolve_master_file(self.master_path, relative_path)
-                if path.suffix.lower() not in MP4_METADATA_EXTENSIONS:
-                    report["unsupported"].append(
-                        {
-                            "path": display_path,
-                            "reason": "El archivo no es MP4/M4V; no admite este campo.",
-                        }
-                    )
-                    self.progress.emit(index, total, display_path)
-                    continue
-
-                if not path.is_file():
-                    report["missing"].append(
-                        {
-                            "path": display_path,
-                            "reason": "El archivo ya no existe o no es un archivo regular.",
-                        }
-                    )
-                    self.progress.emit(index, total, display_path)
-                    continue
-
                 status, raw_comment = comment_status_from_path(str(path))
+                is_scheduled = relative_path in current_links
+
                 if status == "foreign":
-                    report["blocked"].append(
-                        {
-                            "path": display_path,
-                            "reason": (
-                                "El comentario ©cmt contiene datos ajenos a "
-                                "FrameEtude; se conservó sin modificar."
-                            ),
-                        }
-                    )
-                    self.progress.emit(index, total, display_path)
+                    if is_scheduled:
+                        report["blocked"].append(
+                            {
+                                "path": relative_path,
+                                "reason": (
+                                    "El comentario ©cmt contiene datos ajenos "
+                                    "a FrameEtude; se conservó sin modificar."
+                                ),
+                            }
+                        )
+                    self.progress.emit(progress_index, total, relative_path)
                     continue
 
-                current_value = (
-                    comment_display_value(raw_comment, "after_of_episode")
-                    if status == "ours"
-                    else ""
+                payload = _comment_payload(status, raw_comment)
+                stored_after = _stored_text(payload, "after_of_episode")
+                is_planner_owned = (
+                    _stored_text(payload, PLANNER_OWNERSHIP_KEY)
+                    == PLANNER_OWNERSHIP_VALUE
                 )
 
-                if expected_old is not None and current_value != expected_old:
-                    report["preserved"].append(
+                if is_scheduled:
+                    desired_after = current_links[relative_path]
+                    if (
+                        is_planner_owned
+                        and stored_after == desired_after
+                    ):
+                        report["unchanged"].append({"path": relative_path})
+                        self.progress.emit(progress_index, total, relative_path)
+                        continue
+
+                    save_mp4_updates(
+                        str(path),
                         {
-                            "path": display_path,
-                            "reason": (
-                                "El valor actual de After of... fue cambiado "
-                                "manualmente; no se sobrescribió."
-                            ),
-                        }
+                            "after_of_episode": desired_after,
+                            PLANNER_OWNERSHIP_KEY: PLANNER_OWNERSHIP_VALUE,
+                        },
                     )
-                    self.progress.emit(index, total, display_path)
-                    continue
-
-                if current_value == desired_value:
-                    report["unchanged"].append({"path": display_path})
-                    self.progress.emit(index, total, display_path)
-                    continue
-
-                save_mp4_updates(
-                    str(path),
-                    {"after_of_episode": desired_value},
-                )
-                report["updated"].append({"path": display_path})
+                    report["updated"].append({"path": relative_path})
+                elif is_planner_owned:
+                    # This path is no longer scheduled. Clear only links that
+                    # carry the planner ownership key; manual values are intact.
+                    save_mp4_updates(
+                        str(path),
+                        {
+                            "after_of_episode": "",
+                            PLANNER_OWNERSHIP_KEY: "",
+                        },
+                    )
+                    report["updated"].append({"path": relative_path})
             except Exception as error:
                 report["failed"].append(
-                    {"path": display_path, "reason": str(error)}
+                    {"path": relative_path, "reason": str(error)}
                 )
 
-            self.progress.emit(index, total, display_path)
+            self.progress.emit(progress_index, total, relative_path)
 
         self.completed.emit(report)
