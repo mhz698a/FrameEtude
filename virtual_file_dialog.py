@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+from PyQt6 import QtCore, QtWidgets
+
+from year_planner_storage import VirtualFileRecord, new_virtual_file_record
+
+
+VIRTUAL_METADATA_FIELDS = (
+    ("title", "Title"),
+    ("album", "Album"),
+    ("artist", "Artist"),
+    ("track", "Track"),
+    ("release_date", "Release date"),
+    ("disk", "Disk / Season"),
+    ("genre", "Genre"),
+    ("after_of_episode", "After of..."),
+    ("overwrite_1_times", "Overwrite 1"),
+    ("overwrite_2_times", "Overwrite 2"),
+    ("overwrite_anachronic_times", "Anachronic overwrite"),
+    ("overwrite_3_times", "Overwrite 3"),
+    ("free_listener_times", "Free listener times"),
+)
+
+
+class VirtualFileDialog(QtWidgets.QDialog):
+    """Collect the expected filename, destination folder and future metadata."""
+
+    def __init__(
+        self,
+        year: str,
+        relative_folder: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.year = str(year)
+        self._record: VirtualFileRecord | None = None
+        self._metadata_edits: dict[str, QtWidgets.QLineEdit] = {}
+
+        self.setWindowTitle("Crear archivo ficticio")
+        self.setMinimumWidth(760)
+        self.resize(820, 590)
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        description = QtWidgets.QLabel(
+            "Define el nombre exacto que tendrá el video cuando llegue. "
+            "Los metadatos se conservarán para aplicarlos al archivo real."
+        )
+        description.setWordWrap(True)
+        root.addWidget(description)
+
+        identity_group = QtWidgets.QGroupBox("Identificación")
+        identity_form = QtWidgets.QFormLayout(identity_group)
+        identity_form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+
+        self.filename_edit = QtWidgets.QLineEdit()
+        self.filename_edit.setPlaceholderText("Ejemplo: Episode 01.mp4")
+        self.filename_edit.setClearButtonEnabled(True)
+        identity_form.addRow("Nombre de archivo:", self.filename_edit)
+
+        self.folder_edit = QtWidgets.QLineEdit(relative_folder)
+        self.folder_edit.setPlaceholderText(
+            "Vacío = carpeta master; admite rutas relativas"
+        )
+        self.folder_edit.setClearButtonEnabled(True)
+        self.folder_edit.setToolTip(
+            "Ruta relativa a la carpeta master donde se espera recibir el video."
+        )
+        identity_form.addRow("Carpeta relativa:", self.folder_edit)
+        root.addWidget(identity_group)
+
+        metadata_group = QtWidgets.QGroupBox("Metadatos previstos")
+        metadata_grid = QtWidgets.QGridLayout(metadata_group)
+        metadata_grid.setColumnStretch(1, 1)
+        metadata_grid.setColumnStretch(3, 1)
+        metadata_grid.setHorizontalSpacing(12)
+        metadata_grid.setVerticalSpacing(8)
+
+        for index, (key, label) in enumerate(VIRTUAL_METADATA_FIELDS):
+            row = index // 2
+            pair_column = (index % 2) * 2
+            edit = QtWidgets.QLineEdit()
+            edit.setClearButtonEnabled(True)
+            edit.setPlaceholderText(label)
+            if key == "free_listener_times":
+                edit.setPlaceholderText("Separar hasta tres valores con /")
+            elif key.startswith("overwrite_") or key == "overwrite_anachronic_times":
+                edit.setPlaceholderText("Rango horario")
+            self._metadata_edits[key] = edit
+            metadata_grid.addWidget(
+                QtWidgets.QLabel(f"{label}:"),
+                row,
+                pair_column,
+            )
+            metadata_grid.addWidget(edit, row, pair_column + 1)
+
+        root.addWidget(metadata_group, 1)
+
+        note = QtWidgets.QLabel(
+            "El archivo ficticio no crea ningún video ni modifica archivos existentes."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #999999;")
+        root.addWidget(note)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Save
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        self.filename_edit.setFocus()
+
+    def virtual_file_record(self) -> VirtualFileRecord:
+        if self._record is None:
+            raise RuntimeError("El diálogo todavía no tiene un registro válido.")
+        return dict(self._record)
+
+    def accept(self) -> None:
+        metadata = {
+            key: edit.text().strip()
+            for key, edit in self._metadata_edits.items()
+            if edit.text().strip()
+        }
+
+        try:
+            self._record = new_virtual_file_record(
+                self.year,
+                self.filename_edit.text(),
+                self.folder_edit.text(),
+                metadata,
+            )
+        except (TypeError, ValueError) as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Archivo ficticio inválido",
+                str(error),
+            )
+            return
+
+        super().accept()
