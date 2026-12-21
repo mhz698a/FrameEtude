@@ -78,6 +78,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.available_list.itemDoubleClicked.connect(
             lambda _item: self.add_selected()
         )
+        self.available_list.itemSelectionChanged.connect(self._update_buttons)
         available_column.addWidget(self.available_list, 1)
 
         middle_column = QtWidgets.QVBoxLayout()
@@ -105,6 +106,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.pending_list.itemDoubleClicked.connect(
             lambda _item: self.remove_selected()
         )
+        self.pending_list.itemSelectionChanged.connect(self._update_buttons)
         pending_column.addWidget(self.pending_list, 1)
 
         lists_layout.addLayout(available_column, 1)
