@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 from PyQt6 import QtCore
 
 from metadata_edit_lib import comment_status_from_path, save_mp4_updates
+from year_planner_storage import virtual_file_id_from_plan_path
 
 
 MP4_METADATA_EXTENSIONS = frozenset({".mp4", ".m4v"})
@@ -27,6 +28,12 @@ def build_predecessor_map(
     previous = ""
     for _day, paths in sorted(scheduled_paths.items()):
         for relative_path in paths:
+            # Placeholders have a reserved planner reference, not a physical
+            # video path. Keep them in the calendar but out of MP4 metadata
+            # reconciliation until a real file has been associated.
+            if virtual_file_id_from_plan_path(relative_path) is not None:
+                continue
+
             if relative_path in result:
                 raise ValueError(
                     f"El archivo aparece más de una vez en la secuencia: "
