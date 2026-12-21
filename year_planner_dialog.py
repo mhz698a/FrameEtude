@@ -25,6 +25,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._pending_paths: list[str] = []
         self._scheduled_paths: dict[str, list[str]] = {}
         self._metadata_sync_pending = False
+        self._metadata_sync_progress_dialog = None
+        self._metadata_sync_loop = None
+        self._metadata_sync_result = None
         self._missing_paths: set[str] = set()
         self._plan_load_error = ""
         self._markdown_path = ""
@@ -543,6 +546,31 @@ class YearPlannerDialog(QtWidgets.QDialog):
                     index < len(day_paths) - 1
                 )
 
+    @QtCore.pyqtSlot(int, int, str)
+    def _on_metadata_sync_progress(
+        self,
+        index: int,
+        total: int,
+        relative_path: str,
+    ) -> None:
+        """Update the progress dialog on the GUI thread."""
+        progress = self._metadata_sync_progress_dialog
+        if progress is None:
+            return
+        progress.setRange(0, max(1, total))
+        progress.setValue(index)
+        progress.setLabelText(
+            f"Sincronizando After of... ({index}/{total})\n{relative_path}"
+        )
+
+    @QtCore.pyqtSlot(object)
+    def _on_metadata_sync_completed(self, report: object) -> None:
+        """Receive worker completion on the GUI thread and release the wait loop."""
+        self._metadata_sync_result = report
+        loop = self._metadata_sync_loop
+        if loop is not None:
+            loop.quit()
+
     def _run_metadata_sync(self) -> dict[str, list[dict[str, str]]]:
         """Run MP4 metadata synchronization while keeping the dialog responsive."""
         worker = YearPlannerMetadataSyncThread(
@@ -552,7 +580,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         )
         estimated_total = max(
             1,
-            sum(len(paths) for paths in self._scheduled_paths.values())
+            sum(len(paths) for paths in self._scheduled_paths.values()),
         )
         progress = QtWidgets.QProgressDialog(
             "Preparando sincronización de After of...",
@@ -569,31 +597,25 @@ class YearPlannerDialog(QtWidgets.QDialog):
         progress.setAutoReset(False)
 
         loop = QtCore.QEventLoop(self)
-        result: dict[str, object] = {}
+        self._metadata_sync_progress_dialog = progress
+        self._metadata_sync_loop = loop
+        self._metadata_sync_result = None
 
-        def update_progress(index: int, total: int, relative_path: str) -> None:
-            progress.setRange(0, max(1, total))
-            progress.setValue(index)
-            progress.setLabelText(
-                f"Sincronizando After of... ({index}/{total})\n{relative_path}"
-            )
-
-        def finish_sync(report: object) -> None:
-            result["report"] = report
-            progress.close()
-            loop.quit()
-
-        worker.progress.connect(update_progress)
-        worker.completed.connect(finish_sync)
+        worker.progress.connect(self._on_metadata_sync_progress)
+        worker.completed.connect(self._on_metadata_sync_completed)
         worker.start()
         progress.show()
         loop.exec()
         worker.wait()
+
         progress.close()
         progress.deleteLater()
         worker.deleteLater()
+        self._metadata_sync_progress_dialog = None
+        self._metadata_sync_loop = None
 
-        report = result.get("report")
+        report = self._metadata_sync_result
+        self._metadata_sync_result = None
         if not isinstance(report, dict):
             return {
                 "updated": [],
@@ -601,7 +623,12 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 "unsupported": [],
                 "missing": [],
                 "blocked": [],
-                "failed": [{"path": "", "reason": "La sincronización no devolvió un resultado."}],
+                "failed": [
+                    {
+                        "path": "",
+                        "reason": "La sincronización no devolvió un resultado.",
+                    }
+                ],
             }
         return report
 
