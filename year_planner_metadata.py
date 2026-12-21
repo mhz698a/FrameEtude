@@ -32,6 +32,9 @@ def build_predecessor_map(
             # video path. Keep them in the calendar but out of MP4 metadata
             # reconciliation until a real file has been associated.
             if virtual_file_id_from_plan_path(relative_path) is not None:
+                # The next real video cannot point to an absent placeholder.
+                # Start a new physical-video segment until association resolves.
+                previous = ""
                 continue
 
             if relative_path in result:
