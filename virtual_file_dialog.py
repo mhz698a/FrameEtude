@@ -13,6 +13,8 @@ VIRTUAL_METADATA_FIELDS = (
     ("release_date", "Release date"),
     ("disk", "Disk / Season"),
     ("genre", "Genre"),
+    ("real_ctime", "Real Created"),
+    ("real_mtime", "Real Modified"),
     ("after_of_episode", "After of..."),
     ("overwrite_1_times", "Overwrite 1"),
     ("overwrite_2_times", "Overwrite 2"),
