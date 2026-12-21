@@ -1,6 +1,7 @@
 import os, datetime, re
 import functools
 from ctypes import wintypes, windll
+from pathlib import Path
 from typing import Any
 from PyQt6 import QtCore, QtGui, QtWidgets
 import config
@@ -15,6 +16,9 @@ from metadata_edit_lib import (
     comment_status_from_path,
 )
 from about_season_dialog import load_seasons_for_year
+from year_planner_inventory import find_master_folder
+from year_planner_storage import load_virtual_files, save_virtual_files
+from virtual_file_dialog import VirtualFileDialog
 
 try:
     from mutagen.mp4 import MP4
@@ -1162,6 +1166,119 @@ class FileTableWidget(QtWidgets.QTableWidget):
         for column in range(self.columnCount()):
             self.resizeColumnToContents(column)
 
+    def _virtual_file_context(self) -> tuple[str, Path, str]:
+        """Resolve the active year, master directory and expected file folder."""
+        year = self._selected_year_full()
+        if not year:
+            raise ValueError("No hay un año válido seleccionado.")
+
+        master_path = find_master_folder(
+            year,
+            base_root=config.BASE_INTERNAL_ROOT,
+        ).expanduser().resolve()
+        current_folder = Path(self._current_folder).expanduser().resolve()
+
+        if not current_folder.is_dir():
+            raise FileNotFoundError(
+                "La carpeta mostrada en la tabla ya no existe."
+            )
+
+        try:
+            relative_folder = current_folder.relative_to(master_path).as_posix()
+        except ValueError as error:
+            raise ValueError(
+                "La carpeta mostrada en la tabla no pertenece al master "
+                "del año activo."
+            ) from error
+
+        if relative_folder == ".":
+            relative_folder = ""
+
+        return year, master_path, relative_folder
+
+    def create_virtual_file(self) -> None:
+        """Create a pending virtual file from the current table folder."""
+        try:
+            year, master_path, relative_folder = self._virtual_file_context()
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Crear archivo ficticio",
+                str(error),
+            )
+            return
+
+        dialog = VirtualFileDialog(
+            year,
+            relative_folder=relative_folder,
+            parent=self,
+        )
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        record = dialog.virtual_file_record()
+
+        try:
+            destination_folder = (
+                master_path / record["relative_folder"]
+            ).resolve()
+            try:
+                destination_folder.relative_to(master_path)
+            except ValueError as error:
+                raise ValueError(
+                    "La carpeta prevista sale del directorio master."
+                ) from error
+
+            destination_path = destination_folder / record["filename"]
+            if destination_path.exists():
+                raise FileExistsError(
+                    "Ya existe un archivo real con ese nombre en la carpeta prevista."
+                )
+
+            stored = load_virtual_files(
+                year,
+                master_path=master_path,
+            )
+            records = list(stored["virtual_files"])
+            filename_key = record["filename"].casefold()
+            duplicate = next(
+                (
+                    existing
+                    for existing in records
+                    if existing["filename"].casefold() == filename_key
+                ),
+                None,
+            )
+            if duplicate is not None:
+                raise ValueError(
+                    "Ya existe un archivo ficticio con ese nombre en el año "
+                    f"{year}. Los nombres deben ser únicos para poder detectar "
+                    "el archivo real sin ambigüedad."
+                )
+
+            records.append(record)
+            markdown_path = save_virtual_files(
+                year,
+                records,
+                master_path=master_path,
+            )
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(
+                self,
+                "No se pudo crear el archivo ficticio",
+                str(error),
+            )
+            return
+
+        QtWidgets.QMessageBox.information(
+            self,
+            "Archivo ficticio creado",
+            (
+                f"Se guardó '{record['filename']}' como archivo pendiente.\n\n"
+                f"Documento: {markdown_path}"
+            ),
+        )
+
     def contextMenuEvent(self, event: QtGui.QContextMenuEvent):
         pos = event.pos()
 
@@ -1192,10 +1309,26 @@ class FileTableWidget(QtWidgets.QTableWidget):
             }
         """)
 
+        if not cell:
+            if header or corner:
+                return super().contextMenuEvent(event)
+            menu.addAction(
+                "Crear archivo ficticio...",
+                self.create_virtual_file,
+            )
+            menu.exec(event.globalPos())
+            event.accept()
+            return
+
         if cell:
             index = self.indexAt(pos)
             if index.isValid():
-                
+                menu.addAction(
+                    "Crear archivo ficticio...",
+                    self.create_virtual_file,
+                )
+                menu.addSeparator()
+
                 logical_col = index.column()
                 logical_key = self.COLUMNS[logical_col][1]
                 
