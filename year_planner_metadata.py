@@ -21,8 +21,9 @@ def build_predecessor_map(
     """
     Flatten the annual schedule in chronological/day order.
 
-    Every scheduled item maps to the relative path of the immediately
-    preceding item. The first item maps to an empty string.
+    Physical files map to the preceding physical file in their contiguous
+    scheduled segment. An unreceived virtual file starts a new segment because
+    it has no physical path that can safely be written to MP4 metadata.
     """
     result: dict[str, str] = {}
     previous = ""
