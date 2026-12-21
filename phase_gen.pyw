@@ -7,7 +7,7 @@ Genera un Markdown con:
 - ## Master Folders
 
 Búsqueda:
-E:\\_Internal\\{year}\\{prefix}. ___[master]\\...
+config.BASE_INTERNAL_ROOT\\{year}\\{prefix}. ___[master]\\...
 
 Donde:
 prefix = f"{int(year) - 2003:02d}. "
@@ -30,8 +30,6 @@ from year_planner_storage import (
     preserve_planner_section,
     resolve_year_markdown_path,
 )
-
-_strcmp_logical = ctypes.windll.shlwapi.StrCmpLogicalW
 
 
 BASE_ROOT = Path(config.BASE_INTERNAL_ROOT).expanduser()
