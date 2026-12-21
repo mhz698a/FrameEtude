@@ -6,6 +6,7 @@ from PyQt6 import QtCore, QtWidgets
 
 from year_planner_inventory import InventoryEntry, scan_year_inventory
 from year_planner_storage import load_year_plan, save_year_plan
+from year_planner_metadata import YearPlannerMetadataSyncThread
 
 
 PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole.value
@@ -23,6 +24,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._entries: dict[str, InventoryEntry] = {}
         self._pending_paths: list[str] = []
         self._scheduled_paths: dict[str, list[str]] = {}
+        self._original_scheduled_paths: dict[str, list[str]] = {}
+        self._metadata_sync_pending = False
         self._missing_paths: set[str] = set()
         self._plan_load_error = ""
         self._markdown_path = ""
@@ -221,6 +224,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
             self._scheduled_paths = {
                 day: list(paths)
                 for day, paths in plan["scheduled_paths"].items()
+            }
+            self._original_scheduled_paths = {
+                day: list(paths)
+                for day, paths in self._scheduled_paths.items()
             }
             planned_paths = set(self._pending_paths)
             for paths in self._scheduled_paths.values():
@@ -541,8 +548,94 @@ class YearPlannerDialog(QtWidgets.QDialog):
                     index < len(day_paths) - 1
                 )
 
+    def _run_metadata_sync(self) -> dict[str, list[dict[str, str]]]:
+        """Run MP4 metadata synchronization while keeping the dialog responsive."""
+        worker = YearPlannerMetadataSyncThread(
+            self.master_path,
+            self._original_scheduled_paths,
+            self._scheduled_paths,
+            self,
+        )
+        estimated_total = max(
+            1,
+            sum(len(paths) for paths in self._scheduled_paths.values())
+            + sum(len(paths) for paths in self._original_scheduled_paths.values()),
+        )
+        progress = QtWidgets.QProgressDialog(
+            "Preparando sincronización de After of...",
+            "",
+            0,
+            estimated_total,
+            self,
+        )
+        progress.setWindowTitle("Planeador anual")
+        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        progress.setCancelButton(None)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+
+        loop = QtCore.QEventLoop(self)
+        result: dict[str, object] = {}
+
+        def update_progress(index: int, total: int, relative_path: str) -> None:
+            progress.setRange(0, max(1, total))
+            progress.setValue(index)
+            progress.setLabelText(
+                f"Sincronizando After of... ({index}/{total})\n{relative_path}"
+            )
+
+        def finish_sync(report: object) -> None:
+            result["report"] = report
+            progress.close()
+            loop.quit()
+
+        worker.progress.connect(update_progress)
+        worker.completed.connect(finish_sync)
+        worker.start()
+        progress.show()
+        loop.exec()
+        worker.wait()
+        progress.close()
+        progress.deleteLater()
+        worker.deleteLater()
+
+        report = result.get("report")
+        if not isinstance(report, dict):
+            return {
+                "updated": [],
+                "unchanged": [],
+                "unsupported": [],
+                "missing": [],
+                "blocked": [],
+                "preserved": [],
+                "failed": [{"path": "", "reason": "La sincronización no devolvió un resultado."}],
+            }
+        return report
+
+    def _refresh_metadata_rows(
+        self,
+        report: dict[str, list[dict[str, str]]],
+    ) -> None:
+        updated = report.get("updated", [])
+        if not updated:
+            return
+
+        table = getattr(self.parent(), "file_table", None)
+        if table is not None:
+            for item in updated:
+                relative_path = item.get("path", "")
+                if relative_path:
+                    absolute_path = Path(self.master_path) / relative_path
+                    table.invalidate_folder(str(absolute_path.parent))
+
+        parent = self.parent()
+        refresh = getattr(parent, "refresh_active_year", None)
+        if callable(refresh):
+            refresh()
+
     def save_plan(self) -> bool:
-        """Persist the current plan in the annual wroad Markdown document."""
+        """Persist the Markdown plan and synchronize its MP4 predecessor links."""
         if self._plan_load_error:
             QtWidgets.QMessageBox.warning(
                 self,
@@ -552,6 +645,27 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 f"{self._plan_load_error}",
             )
             return False
+
+        has_metadata_schedule = bool(
+            self._scheduled_paths or self._original_scheduled_paths
+        )
+        if has_metadata_schedule:
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                "Sincronizar After of...",
+                (
+                    "Se guardará el plan en Markdown y se sincronizará After of... "
+                    "en los archivos MP4/M4V programados.\n\n"
+                    "Los archivos no MP4 no recibirán cambios de metadatos. "
+                    "Los comentarios ajenos a FrameEtude no se sobrescribirán.\n\n"
+                    "¿Continuar?"
+                ),
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.Yes,
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return False
 
         try:
             markdown_path = save_year_plan(
@@ -570,18 +684,90 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
         self._markdown_path = str(markdown_path)
         self._dirty = False
-        self.status_label.setText(f"Plan guardado en: {self._markdown_path}")
+
+        if not has_metadata_schedule:
+            self.status_label.setText(
+                f"Plan guardado en: {self._markdown_path}"
+            )
+            return True
+
+        report = self._run_metadata_sync()
+        updated_count = len(report.get("updated", []))
+        unchanged_count = len(report.get("unchanged", []))
+        unsupported_count = len(report.get("unsupported", []))
+        missing_count = len(report.get("missing", []))
+        blocked_count = len(report.get("blocked", []))
+        preserved_count = len(report.get("preserved", []))
+        failed_count = len(report.get("failed", []))
+
+        incomplete = bool(missing_count or blocked_count or failed_count)
+        self._metadata_sync_pending = incomplete
+        if not incomplete:
+            self._original_scheduled_paths = {
+                day: list(paths)
+                for day, paths in self._scheduled_paths.items()
+            }
+
+        self._refresh_metadata_rows(report)
+
+        summary = [
+            f"Plan guardado: {self._markdown_path}",
+            f"Metadatos actualizados: {updated_count}",
+            f"Sin cambios: {unchanged_count}",
+            f"Sin soporte MP4/M4V: {unsupported_count}",
+            f"Archivos ausentes: {missing_count}",
+            f"Comentarios protegidos: {blocked_count}",
+            f"Ediciones manuales conservadas: {preserved_count}",
+            f"Errores: {failed_count}",
+        ]
+        details: list[str] = []
+        for category in ("missing", "blocked", "failed", "preserved"):
+            for item in report.get(category, [])[:8]:
+                path = item.get("path", "")
+                reason = item.get("reason", "")
+                details.append(f"{path}: {reason}" if path else reason)
+        message = "\n".join(summary)
+        if details:
+            message += "\n\nDetalles:\n" + "\n".join(details)
+
+        self.status_label.setText(
+            f"Plan guardado. {updated_count} metadatos actualizados; "
+            f"{missing_count + blocked_count + failed_count} pendientes de sincronizar."
+        )
+        if incomplete:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Plan guardado con sincronización parcial",
+                message,
+            )
+        else:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Planeador anual",
+                message,
+            )
         return True
 
     def closeEvent(self, event) -> None:
-        if not self._dirty:
+        if not self._dirty and not self._metadata_sync_pending:
             event.accept()
             return
 
+        if self._metadata_sync_pending and not self._dirty:
+            prompt = (
+                "El plan ya está guardado, pero algunos metadatos no se "
+                "sincronizaron. Puedes reintentar antes de cerrar."
+            )
+        else:
+            prompt = (
+                "Hay cambios en el planeador o sincronizaciones pendientes "
+                "que todavía necesitan guardarse."
+            )
+
         answer = QtWidgets.QMessageBox.question(
             self,
-            "Cambios sin guardar",
-            "Hay cambios en el planeador que todavía no se han guardado.",
+            "Cambios pendientes",
+            prompt,
             QtWidgets.QMessageBox.StandardButton.Save
             | QtWidgets.QMessageBox.StandardButton.Discard
             | QtWidgets.QMessageBox.StandardButton.Cancel,
