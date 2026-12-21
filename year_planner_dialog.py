@@ -9,7 +9,6 @@ from year_planner_storage import (
     load_year_plan,
     load_virtual_files,
     save_year_plan,
-    virtual_file_id_from_plan_path,
     virtual_plan_path,
 )
 from year_planner_metadata import YearPlannerMetadataSyncThread
