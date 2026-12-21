@@ -263,7 +263,6 @@ def main() -> int:
         output_path = wroad_folder / f"The_Year_{year}.md"
 
         # Conservar el bloque del planeador al regenerar el inventario.
-        previous_markdown = None
         if output_path.exists():
             previous_markdown = output_path.read_text(encoding="utf-8")
             md = preserve_planner_section(md, previous_markdown)
