@@ -601,7 +601,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 "unsupported": [],
                 "missing": [],
                 "blocked": [],
-                "preserved": [],
                 "failed": [{"path": "", "reason": "La sincronización no devolvió un resultado."}],
             }
         return report
