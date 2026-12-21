@@ -624,6 +624,8 @@ def save_virtual_files(
     else:
         markdown = f"# The Year {year_text}\n"
 
+    # Never replace a virtual-file block that cannot be parsed safely.
+    parse_virtual_files_section(markdown, year_text)
     updated_markdown = merge_virtual_files_section(markdown, section)
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
 
