@@ -645,8 +645,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 "Se guardará el plan en Markdown y se reconciliarán los enlaces "
                 "After of... administrados por el planeador en toda la carpeta "
                 "master.\n\n"
-                "Los enlaces manuales se conservarán. Los archivos no MP4/M4V "
-                "no recibirán cambios de metadatos y los comentarios ajenos a "
+                "Los enlaces manuales de archivos fuera de la secuencia se "
+                "conservarán; en los archivos programados manda el orden del plan. "
+                "Los no MP4/M4V no recibirán cambios y los comentarios ajenos a "
                 "FrameEtude no se sobrescribirán.\n\n"
                 "¿Continuar?"
             ),
