@@ -3,6 +3,14 @@ QLabel {
     color: #e6e6e6; 
 }
 
+QToolTip {
+    color: #f0f0f0;
+    background-color: #2b2b2b;
+    border: 1px solid #555555;
+    padding: 5px;
+    border-radius: 3px;
+}
+
 QPushButton { 
     background-color: #3a3a3c; 
     border: 1px solid #2b2b2d; 
