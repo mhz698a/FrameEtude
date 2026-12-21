@@ -26,6 +26,7 @@ COMMENT_KEYS = [
     "real_ctime",
     "real_mtime",
     "after_of_episode",
+    "_planner_after_of_episode",
     "overwrite_1_times",
     "overwrite_2_times",
     "overwrite_anachronic_times",
@@ -327,6 +328,14 @@ def save_mp4_updates(
     comment_updates = {
         key: value for key, value in updates.items() if key in COMMENT_KEYS
     }
+    # A direct/manual edit to After of... relinquishes planner ownership.
+    # The annual planner supplies the marker explicitly when it writes the link.
+    if (
+        "after_of_episode" in comment_updates
+        and "_planner_after_of_episode" not in comment_updates
+    ):
+        comment_updates["_planner_after_of_episode"] = ""
+
     normal_updates = {
         key: value
         for key, value in updates.items()
