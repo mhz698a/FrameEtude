@@ -5,7 +5,13 @@ from pathlib import Path
 from PyQt6 import QtCore, QtWidgets
 
 from year_planner_inventory import InventoryEntry, scan_year_inventory
-from year_planner_storage import load_year_plan, save_year_plan
+from year_planner_storage import (
+    load_year_plan,
+    load_virtual_files,
+    save_year_plan,
+    virtual_file_id_from_plan_path,
+    virtual_plan_path,
+)
 from year_planner_metadata import YearPlannerMetadataSyncThread
 
 
@@ -22,6 +28,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.year = str(year)
         self.master_path = ""
         self._entries: dict[str, InventoryEntry] = {}
+        self._virtual_records: dict[str, dict[str, object]] = {}
+        self._virtual_plan_paths: set[str] = set()
         self._pending_paths: list[str] = []
         self._scheduled_paths: dict[str, list[str]] = {}
         self._metadata_sync_pending = False
@@ -221,12 +229,32 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
         try:
             plan = load_year_plan(self.year, master_path=self.master_path)
+            virtual_data = load_virtual_files(
+                self.year,
+                master_path=self.master_path,
+            )
             self._markdown_path = plan["markdown_path"]
             self._pending_paths = list(plan["pending_paths"])
             self._scheduled_paths = {
                 day: list(paths)
                 for day, paths in plan["scheduled_paths"].items()
             }
+
+            for record in virtual_data["virtual_files"]:
+                if record["status"] not in {"pending", "conflict"}:
+                    continue
+
+                relative_path = virtual_plan_path(record["id"])
+                self._virtual_records[relative_path] = dict(record)
+                self._virtual_plan_paths.add(relative_path)
+                self._entries[relative_path] = {
+                    "path": "",
+                    "relative_path": relative_path,
+                    "source_folder": str(record["relative_folder"]),
+                    "filename": str(record["filename"]),
+                    "extension": Path(str(record["filename"])).suffix.lower(),
+                }
+
             planned_paths = set(self._pending_paths)
             for paths in self._scheduled_paths.values():
                 planned_paths.update(paths)
@@ -272,7 +300,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
             if self._missing_paths else ""
         )
         self.status_label.setText(
-            f"Inventario cargado: {len(inventory['files'])} archivos. "
+            f"Inventario cargado: {len(inventory['files'])} archivos y "
+            f"{len(self._virtual_records)} ficticios. "
             f"Documento: {self._markdown_path}. "
             "La programación se carga desde el Markdown y puede modificarse aquí."
             f"{missing_note}"
@@ -284,9 +313,32 @@ class YearPlannerDialog(QtWidgets.QDialog):
             f'{entry["filename"]}   '
             f'[{entry["source_folder"] or "master"}]'
         )
-        if relative_path in self._missing_paths:
+        if relative_path in self._virtual_plan_paths:
+            record = self._virtual_records[relative_path]
+            marker = (
+                "[FICTICIO · CONFLICTO]"
+                if record.get("status") == "conflict"
+                else "[FICTICIO]"
+            )
+            label = f"{marker} {label}"
+        elif relative_path in self._missing_paths:
             label = f"[Fuera del inventario] {label}"
         return label
+
+    def _style_virtual_item(self, item, relative_path: str) -> None:
+        if relative_path not in self._virtual_plan_paths:
+            return
+
+        item.setBackground(QtGui.QColor("#765A00"))
+        item.setForeground(QtGui.QColor("#FFF1B8"))
+        record = self._virtual_records[relative_path]
+        item.setToolTip(
+            "ARCHIVO FICTICIO\n"
+            f"Nombre esperado: {record['filename']}\n"
+            f"Carpeta prevista: {record['relative_folder'] or 'master'}\n"
+            f"Estado: {record['status']}\n"
+            "Todavía no existe un archivo físico asociado."
+        )
 
     def add_selected(self) -> None:
         selected_paths = [
@@ -450,6 +502,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             )
             item.setData(PATH_ROLE, relative_path)
             item.setToolTip(relative_path)
+            self._style_virtual_item(item, relative_path)
             self.available_list.addItem(item)
 
         self.plan_tree.clear()
@@ -471,6 +524,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             item.setData(0, PATH_ROLE, relative_path)
             item.setData(0, KIND_ROLE, "pending")
             item.setToolTip(0, relative_path)
+            self._style_virtual_item(item, relative_path)
             pending_group.addChild(item)
 
         for day in sorted(self._scheduled_paths):
@@ -500,6 +554,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 item.setData(0, KIND_ROLE, "scheduled")
                 item.setData(0, DATE_ROLE, day)
                 item.setToolTip(0, f"{day}\n{relative_path}")
+                self._style_virtual_item(item, relative_path)
                 day_group.addChild(item)
 
         self.plan_tree.expandAll()
