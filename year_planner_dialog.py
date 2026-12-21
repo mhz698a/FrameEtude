@@ -24,7 +24,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._entries: dict[str, InventoryEntry] = {}
         self._pending_paths: list[str] = []
         self._scheduled_paths: dict[str, list[str]] = {}
-        self._original_scheduled_paths: dict[str, list[str]] = {}
         self._metadata_sync_pending = False
         self._missing_paths: set[str] = set()
         self._plan_load_error = ""
@@ -224,10 +223,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
             self._scheduled_paths = {
                 day: list(paths)
                 for day, paths in plan["scheduled_paths"].items()
-            }
-            self._original_scheduled_paths = {
-                day: list(paths)
-                for day, paths in self._scheduled_paths.items()
             }
             planned_paths = set(self._pending_paths)
             for paths in self._scheduled_paths.values():
@@ -552,14 +547,12 @@ class YearPlannerDialog(QtWidgets.QDialog):
         """Run MP4 metadata synchronization while keeping the dialog responsive."""
         worker = YearPlannerMetadataSyncThread(
             self.master_path,
-            self._original_scheduled_paths,
             self._scheduled_paths,
             self,
         )
         estimated_total = max(
             1,
             sum(len(paths) for paths in self._scheduled_paths.values())
-            + sum(len(paths) for paths in self._original_scheduled_paths.values()),
         )
         progress = QtWidgets.QProgressDialog(
             "Preparando sincronización de After of...",
@@ -646,26 +639,24 @@ class YearPlannerDialog(QtWidgets.QDialog):
             )
             return False
 
-        has_metadata_schedule = bool(
-            self._scheduled_paths or self._original_scheduled_paths
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Sincronizar After of...",
+            (
+                "Se guardará el plan en Markdown y se reconciliarán los enlaces "
+                "After of... administrados por el planeador en toda la carpeta "
+                "master.\n\n"
+                "Los enlaces manuales se conservarán. Los archivos no MP4/M4V "
+                "no recibirán cambios de metadatos y los comentarios ajenos a "
+                "FrameEtude no se sobrescribirán.\n\n"
+                "¿Continuar?"
+            ),
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.Yes,
         )
-        if has_metadata_schedule:
-            answer = QtWidgets.QMessageBox.question(
-                self,
-                "Sincronizar After of...",
-                (
-                    "Se guardará el plan en Markdown y se sincronizará After of... "
-                    "en los archivos MP4/M4V programados.\n\n"
-                    "Los archivos no MP4 no recibirán cambios de metadatos. "
-                    "Los comentarios ajenos a FrameEtude no se sobrescribirán.\n\n"
-                    "¿Continuar?"
-                ),
-                QtWidgets.QMessageBox.StandardButton.Yes
-                | QtWidgets.QMessageBox.StandardButton.No,
-                QtWidgets.QMessageBox.StandardButton.Yes,
-            )
-            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
-                return False
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return False
 
         try:
             markdown_path = save_year_plan(
@@ -685,28 +676,16 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._markdown_path = str(markdown_path)
         self._dirty = False
 
-        if not has_metadata_schedule:
-            self.status_label.setText(
-                f"Plan guardado en: {self._markdown_path}"
-            )
-            return True
-
         report = self._run_metadata_sync()
         updated_count = len(report.get("updated", []))
         unchanged_count = len(report.get("unchanged", []))
         unsupported_count = len(report.get("unsupported", []))
         missing_count = len(report.get("missing", []))
         blocked_count = len(report.get("blocked", []))
-        preserved_count = len(report.get("preserved", []))
         failed_count = len(report.get("failed", []))
 
         incomplete = bool(missing_count or blocked_count or failed_count)
         self._metadata_sync_pending = incomplete
-        if not incomplete:
-            self._original_scheduled_paths = {
-                day: list(paths)
-                for day, paths in self._scheduled_paths.items()
-            }
 
         self._refresh_metadata_rows(report)
 
@@ -717,11 +696,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
             f"Sin soporte MP4/M4V: {unsupported_count}",
             f"Archivos ausentes: {missing_count}",
             f"Comentarios protegidos: {blocked_count}",
-            f"Ediciones manuales conservadas: {preserved_count}",
             f"Errores: {failed_count}",
         ]
         details: list[str] = []
-        for category in ("missing", "blocked", "failed", "preserved"):
+        for category in ("missing", "blocked", "failed"):
             for item in report.get(category, [])[:8]:
                 path = item.get("path", "")
                 reason = item.get("reason", "")
