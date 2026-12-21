@@ -51,6 +51,7 @@ class VirtualFileRecord(TypedDict):
     metadata: dict[str, str]
     status: str
     matched_path: str
+    conflict_reason: str
 
 
 def _normalize_year(year: int | str) -> str:
@@ -495,6 +496,10 @@ def _validate_virtual_file_record(
             f"El archivo ficticio {filename} figura como asociado pero no tiene ruta real."
         )
 
+    conflict_reason = str(value.get("conflict_reason", "")).strip()
+    if status != "conflict":
+        conflict_reason = ""
+
     return {
         "id": identifier,
         "year": year_text,
@@ -503,6 +508,7 @@ def _validate_virtual_file_record(
         "metadata": metadata,
         "status": status,
         "matched_path": matched_path,
+        "conflict_reason": conflict_reason,
     }
 
 
@@ -521,6 +527,7 @@ def new_virtual_file_record(
         "metadata": dict(metadata or {}),
         "status": "pending",
         "matched_path": "",
+        "conflict_reason": "",
     }
     return _validate_virtual_file_record(record, year)
 
@@ -697,6 +704,249 @@ def save_virtual_files(
                 pass
 
     return markdown_path
+
+
+def reconcile_virtual_file_records(
+    year: int | str,
+    inventory_files: list[dict[str, str]],
+    master_path: str | Path | None = None,
+    base_root: str | Path | None = None,
+) -> dict[str, object]:
+    """
+    Associate pending placeholders with unique real files by exact filename.
+
+    Matching is case-insensitive but never fuzzy. Multiple physical candidates,
+    duplicate placeholder names, or a duplicate planner entry remain conflicts.
+    The virtual-file block and planner block are written in one atomic Markdown
+    replacement so dates and ordering survive the association.
+    """
+    year_text = _normalize_year(year)
+    markdown_path = resolve_year_markdown_path(
+        year_text,
+        master_path=master_path,
+        base_root=base_root,
+    )
+
+    if markdown_path.exists():
+        try:
+            with markdown_path.open("r", encoding="utf-8", newline="") as stream:
+                markdown = stream.read()
+        except OSError as error:
+            raise OSError(
+                f"No se pudo leer el documento para asociar archivos ficticios: "
+                f"{markdown_path}"
+            ) from error
+    else:
+        markdown = f"# The Year {year_text}\\n"
+
+    records = parse_virtual_files_section(markdown, year_text)
+    if not records:
+        return {
+            "year": year_text,
+            "markdown_path": str(markdown_path),
+            "matched": [],
+            "conflicts": [],
+            "pending": [],
+            "changed": False,
+        }
+
+    pending_paths, scheduled_paths = parse_planner_section(markdown, year_text)
+    active_records = [
+        record for record in records
+        if record["status"] in {"pending", "conflict"}
+    ]
+
+    records_by_name: dict[str, list[VirtualFileRecord]] = {}
+    for record in active_records:
+        records_by_name.setdefault(record["filename"].casefold(), []).append(record)
+
+    files_by_name: dict[str, list[dict[str, str]]] = {}
+    for entry in inventory_files:
+        filename = str(entry.get("filename", ""))
+        relative_path = _validate_relative_path(
+            str(entry.get("relative_path", ""))
+        )
+        files_by_name.setdefault(filename.casefold(), []).append(
+            {"filename": filename, "relative_path": relative_path}
+        )
+
+    planned_paths = set(pending_paths)
+    for paths in scheduled_paths.values():
+        planned_paths.update(paths)
+
+    matched: list[dict[str, str]] = []
+    conflicts: list[dict[str, str]] = []
+    pending: list[dict[str, str]] = []
+    records_changed = False
+    planner_changed = False
+
+    for record in active_records:
+        filename_key = record["filename"].casefold()
+        physical_candidates = files_by_name.get(filename_key, [])
+        duplicate_records = records_by_name.get(filename_key, [])
+
+        reason = ""
+        candidate_path = ""
+        if len(duplicate_records) > 1:
+            reason = (
+                "Hay varios archivos ficticios con el mismo nombre. "
+                "Cada nombre debe identificar una sola ficha."
+            )
+        elif len(physical_candidates) > 1:
+            candidate_names = ", ".join(
+                sorted(
+                    item["relative_path"] for item in physical_candidates
+                )
+            )
+            reason = (
+                "Se encontraron varios videos con ese nombre: "
+                f"{candidate_names}"
+            )
+        elif len(physical_candidates) == 1:
+            candidate_path = physical_candidates[0]["relative_path"]
+            virtual_path = virtual_plan_path(record["id"])
+            virtual_is_planned = virtual_path in planned_paths
+            real_is_planned = candidate_path in planned_paths
+
+            if virtual_is_planned and real_is_planned:
+                reason = (
+                    "El video real ya está incluido en el plan y el ficticio "
+                    "también. No se duplicó ni se cambió la programación."
+                )
+
+        previous_status = record["status"]
+        previous_path = record["matched_path"]
+        previous_reason = record["conflict_reason"]
+
+        if reason:
+            record["status"] = "conflict"
+            record["matched_path"] = ""
+            record["conflict_reason"] = reason
+            conflicts.append(
+                {
+                    "id": record["id"],
+                    "filename": record["filename"],
+                    "reason": reason,
+                }
+            )
+        elif candidate_path:
+            record["status"] = "matched"
+            record["matched_path"] = candidate_path
+            record["conflict_reason"] = ""
+            virtual_path = virtual_plan_path(record["id"])
+
+            if virtual_path in pending_paths:
+                pending_paths = [
+                    candidate_path if path == virtual_path else path
+                    for path in pending_paths
+                ]
+                planner_changed = True
+            for day, paths in list(scheduled_paths.items()):
+                if virtual_path in paths:
+                    scheduled_paths[day] = [
+                        candidate_path if path == virtual_path else path
+                        for path in paths
+                    ]
+                    planner_changed = True
+
+            matched.append(
+                {
+                    "id": record["id"],
+                    "filename": record["filename"],
+                    "matched_path": candidate_path,
+                }
+            )
+        else:
+            record["status"] = "pending"
+            record["matched_path"] = ""
+            record["conflict_reason"] = ""
+            pending.append(
+                {
+                    "id": record["id"],
+                    "filename": record["filename"],
+                }
+            )
+
+        if (
+            record["status"] != previous_status
+            or record["matched_path"] != previous_path
+            or record["conflict_reason"] != previous_reason
+        ):
+            records_changed = True
+
+    if not records_changed and not planner_changed:
+        return {
+            "year": year_text,
+            "markdown_path": str(markdown_path),
+            "matched": matched,
+            "conflicts": conflicts,
+            "pending": pending,
+            "changed": False,
+        }
+
+    updated_markdown = markdown
+    if planner_changed:
+        planner_section = render_planner_section(
+            year_text,
+            pending_paths,
+            scheduled_paths,
+        )
+        updated_markdown = merge_planner_section(
+            updated_markdown,
+            planner_section,
+        )
+
+    if records_changed:
+        virtual_section = render_virtual_files_section(year_text, records)
+        updated_markdown = merge_virtual_files_section(
+            updated_markdown,
+            virtual_section,
+        )
+
+    markdown_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            prefix=f".{markdown_path.name}.",
+            suffix=".tmp",
+            dir=markdown_path.parent,
+            delete=False,
+        ) as stream:
+            temp_path = Path(stream.name)
+            stream.write(updated_markdown)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        if markdown_path.exists():
+            os.chmod(
+                temp_path,
+                stat.S_IMODE(markdown_path.stat().st_mode),
+            )
+        os.replace(temp_path, markdown_path)
+        temp_path = None
+    except OSError as error:
+        raise OSError(
+            f"No se pudo guardar la asociación de archivos ficticios en "
+            f"{markdown_path}: {error}"
+        ) from error
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {
+        "year": year_text,
+        "markdown_path": str(markdown_path),
+        "matched": matched,
+        "conflicts": conflicts,
+        "pending": pending,
+        "changed": True,
+    }
 
 
 def load_year_plan(
