@@ -156,6 +156,7 @@ def _validate_relative_path(value: str) -> str:
     path = PurePosixPath(path_text)
     if (
         not path_text
+        or not path.parts
         or path.is_absolute()
         or path_text.startswith("//")
         or any(part in {"", ".", ".."} for part in path.parts)
@@ -270,10 +271,10 @@ def parse_planner_section(
             raise ValueError(
                 f"Encabezado de día inválido en el plan: {stripped}"
             )
-        if stripped.startswith("#"):
-            mode = None
-            active_day = None
+        if stripped in {START_MARKER, END_MARKER, "## Planeador anual"}:
             continue
+        if stripped.startswith("#"):
+            raise ValueError(f"Encabezado inesperado en el plan: {stripped}")
 
         if mode == "pending":
             if not stripped or stripped == "_Ninguno._":
@@ -293,6 +294,10 @@ def parse_planner_section(
                     f"Elemento programado con formato inválido: {stripped}"
                 )
             scheduled[active_day].append(_decode_code_item(match))
+        elif stripped:
+            raise ValueError(
+                f"Contenido fuera de una sección conocida del planeador: {stripped}"
+            )
 
     all_paths = list(pending)
     for paths in scheduled.values():
