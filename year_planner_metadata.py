@@ -89,6 +89,7 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
             "unsupported": [],
             "missing": [],
             "blocked": [],
+            "preserved": [],
             "failed": [],
         }
 
@@ -166,13 +167,12 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
                 )
 
                 if expected_old is not None and current_value != expected_old:
-                    report["blocked"].append(
+                    report["preserved"].append(
                         {
                             "path": display_path,
                             "reason": (
-                                "El valor actual de After of... ya no coincide "
-                                "con el vínculo anterior del planeador; se "
-                                "conservó la edición existente."
+                                "El valor actual de After of... fue cambiado "
+                                "manualmente; no se sobrescribió."
                             ),
                         }
                     )
