@@ -639,6 +639,25 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 if key == "filename"
                 else str(target.get("metadata", {}).get(key, ""))
             )
+
+        expected_path = (
+            master_path / str(target.get("relative_folder", ""))
+            / str(target.get("filename", ""))
+        )
+        status_text = (
+            "Conflicto de asociación"
+            if target.get("status") == "conflict"
+            else "Pendiente de recibir"
+        )
+        tooltip = (
+            f"ARCHIVO FICTICIO — {status_text}\\n"
+            f"Ruta prevista: {expected_path}\\n"
+            f"ID: {record_id}"
+        )
+        for current_column in range(self.columnCount()):
+            current_item = self.item(row, current_column)
+            if current_item is not None:
+                current_item.setToolTip(tooltip)
         return True
 
     def _edit_virtual_file_cell(
