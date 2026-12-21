@@ -5,8 +5,13 @@ from PyQt6 import QtCore, QtWidgets
 from year_planner_inventory import InventoryEntry, scan_year_inventory
 
 
+PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole.value
+KIND_ROLE = PATH_ROLE + 1
+DATE_ROLE = PATH_ROLE + 2
+
+
 class YearPlannerDialog(QtWidgets.QDialog):
-    """Session-only annual planner selection and unscheduled-file list."""
+    """Session-only annual planner with date assignment and per-day ordering."""
 
     def __init__(self, year: str, parent=None):
         super().__init__(parent)
@@ -14,36 +19,51 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.master_path = ""
         self._entries: dict[str, InventoryEntry] = {}
         self._pending_paths: list[str] = []
+        self._scheduled_paths: dict[str, list[str]] = {}
 
         self.setWindowTitle(f"Planeador anual — {self.year}")
-        self.resize(1050, 620)
-        self.setMinimumSize(820, 480)
+        self.resize(1180, 700)
+        self.setMinimumSize(920, 560)
         self.setModal(True)
         self.setStyleSheet("""
             QDialog { background: #202020; color: #e6e6e6; }
             QLabel { color: #e6e6e6; }
-            QListWidget {
+            QListWidget, QTreeWidget {
                 background: #171717;
                 color: #e6e6e6;
                 border: 1px solid #444444;
                 border-radius: 4px;
                 padding: 4px;
             }
-            QListWidget::item { padding: 5px; }
-            QListWidget::item:selected {
+            QListWidget::item, QTreeWidget::item { padding: 5px; }
+            QListWidget::item:selected, QTreeWidget::item:selected {
                 background: #245a91;
                 color: #ffffff;
             }
-            QPushButton {
+            QTreeWidget::branch { background: #171717; }
+            QPushButton, QDateEdit {
                 background: #383838;
                 color: #eeeeee;
                 border: 1px solid #505050;
                 border-radius: 4px;
-                padding: 7px 12px;
-                min-width: 90px;
+                padding: 7px 10px;
+                min-height: 18px;
             }
+            QDateEdit { min-width: 120px; }
             QPushButton:hover { background: #4a4a4a; }
             QPushButton:disabled { color: #777777; background: #292929; }
+            QCalendarWidget QWidget {
+                background: #242424;
+                color: #eeeeee;
+            }
+            QCalendarWidget QToolButton {
+                color: #eeeeee;
+                background: #383838;
+            }
+            QCalendarWidget QSpinBox {
+                color: #eeeeee;
+                background: #383838;
+            }
         """)
 
         self._build_ui()
@@ -60,8 +80,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         )
         root.addWidget(self.master_label)
 
-        lists_layout = QtWidgets.QHBoxLayout()
-        lists_layout.setSpacing(10)
+        columns = QtWidgets.QHBoxLayout()
+        columns.setSpacing(10)
 
         available_column = QtWidgets.QVBoxLayout()
         available_header = QtWidgets.QHBoxLayout()
@@ -86,37 +106,71 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.add_button = QtWidgets.QPushButton("Añadir  →")
         self.add_button.clicked.connect(self.add_selected)
         middle_column.addWidget(self.add_button)
-        self.remove_button = QtWidgets.QPushButton("←  Retirar")
-        self.remove_button.clicked.connect(self.remove_selected)
-        middle_column.addWidget(self.remove_button)
         middle_column.addStretch(1)
 
-        pending_column = QtWidgets.QVBoxLayout()
-        pending_header = QtWidgets.QHBoxLayout()
-        pending_header.addWidget(QtWidgets.QLabel("En el plan — pendientes de fecha"))
-        pending_header.addStretch(1)
-        self.pending_count = QtWidgets.QLabel("0")
-        pending_header.addWidget(self.pending_count)
-        pending_column.addLayout(pending_header)
+        plan_column = QtWidgets.QVBoxLayout()
+        plan_header = QtWidgets.QHBoxLayout()
+        plan_header.addWidget(QtWidgets.QLabel("Plan de visualización"))
+        plan_header.addStretch(1)
+        self.plan_summary_label = QtWidgets.QLabel("0 programados · 0 pendientes")
+        plan_header.addWidget(self.plan_summary_label)
+        plan_column.addLayout(plan_header)
 
-        self.pending_list = QtWidgets.QListWidget()
-        self.pending_list.setSelectionMode(
+        self.plan_tree = QtWidgets.QTreeWidget()
+        self.plan_tree.setHeaderHidden(True)
+        self.plan_tree.setSelectionMode(
             QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
         )
-        self.pending_list.itemDoubleClicked.connect(
-            lambda _item: self.remove_selected()
-        )
-        self.pending_list.itemSelectionChanged.connect(self._update_buttons)
-        pending_column.addWidget(self.pending_list, 1)
+        self.plan_tree.setUniformRowHeights(True)
+        self.plan_tree.itemSelectionChanged.connect(self._update_buttons)
+        plan_column.addWidget(self.plan_tree, 1)
 
-        lists_layout.addLayout(available_column, 1)
-        lists_layout.addLayout(middle_column)
-        lists_layout.addLayout(pending_column, 1)
-        root.addLayout(lists_layout, 1)
+        date_row = QtWidgets.QHBoxLayout()
+        date_row.addWidget(QtWidgets.QLabel("Asignar al día:"))
+        self.date_edit = QtWidgets.QDateEdit()
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("dd MMM yyyy")
+        numeric_year = int(self.year)
+        first_day = QtCore.QDate(numeric_year, 1, 1)
+        last_day = QtCore.QDate(numeric_year, 12, 31)
+        self.date_edit.setMinimumDate(first_day)
+        self.date_edit.setMaximumDate(last_day)
+        today = QtCore.QDate.currentDate()
+        self.date_edit.setDate(
+            today if first_day <= today <= last_day else first_day
+        )
+        date_row.addWidget(self.date_edit)
+        date_row.addStretch(1)
+        plan_column.addLayout(date_row)
+
+        self.assign_button = QtWidgets.QPushButton("Asignar seleccionados →")
+        self.assign_button.clicked.connect(self.assign_selected_to_date)
+        plan_column.addWidget(self.assign_button)
+
+        order_row = QtWidgets.QHBoxLayout()
+        self.move_up_button = QtWidgets.QPushButton("↑ Subir")
+        self.move_up_button.clicked.connect(lambda: self.move_selected(-1))
+        order_row.addWidget(self.move_up_button)
+        self.move_down_button = QtWidgets.QPushButton("↓ Bajar")
+        self.move_down_button.clicked.connect(lambda: self.move_selected(1))
+        order_row.addWidget(self.move_down_button)
+        self.unassign_button = QtWidgets.QPushButton("Volver a pendientes")
+        self.unassign_button.clicked.connect(self.unassign_selected)
+        order_row.addWidget(self.unassign_button)
+        plan_column.addLayout(order_row)
+
+        self.remove_button = QtWidgets.QPushButton("Retirar del plan")
+        self.remove_button.clicked.connect(self.remove_selected_from_plan)
+        plan_column.addWidget(self.remove_button)
+
+        columns.addLayout(available_column, 1)
+        columns.addLayout(middle_column)
+        columns.addLayout(plan_column, 1.35)
+        root.addLayout(columns, 1)
 
         self.status_label = QtWidgets.QLabel(
-            "La selección es temporal en esta etapa. La asignación por día y "
-            "el guardado en The_Year_{year}.md se incorporarán después."
+            "La selección y la programación son temporales. "
+            "El guardado en The_Year_{year}.md llegará en la etapa 5."
         )
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color: #aaaaaa;")
@@ -136,10 +190,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
         try:
             inventory = scan_year_inventory(self.year)
         except Exception as error:
-            self.master_label.setText("No se pudo localizar o leer la carpeta master.")
+            self.master_label.setText(
+                "No se pudo localizar o leer la carpeta master."
+            )
             self.status_label.setText(str(error))
             self.available_list.setEnabled(False)
-            self.pending_list.setEnabled(False)
             self._update_buttons()
             return
 
@@ -149,95 +204,308 @@ class YearPlannerDialog(QtWidgets.QDialog):
             entry["relative_path"]: entry for entry in inventory["files"]
         }
 
-        for relative_path in sorted(
-            self._entries,
-            key=lambda value: (
-                self._entries[value]["source_folder"].casefold(),
-                self._entries[value]["filename"].casefold(),
-            ),
-        ):
-            entry = self._entries[relative_path]
-            item = QtWidgets.QListWidgetItem(
-                f'{entry["filename"]}   [{entry["source_folder"] or "master"}]'
-            )
-            item.setData(QtCore.Qt.ItemDataRole.UserRole, relative_path)
-            item.setToolTip(relative_path)
-            self.available_list.addItem(item)
-
+        self._rebuild_views()
         self.status_label.setText(
             f"Inventario cargado: {len(self._entries)} archivos. "
-            "Añade los que quieras incorporar al planeador."
+            "Añade los videos al plan, asígnales una fecha y ajusta "
+            "el orden dentro de cada día."
         )
-        self._update_counts()
-        self._update_buttons()
+
+    def _entry_label(self, relative_path: str) -> str:
+        entry = self._entries[relative_path]
+        return (
+            f'{entry["filename"]}   '
+            f'[{entry["source_folder"] or "master"}]'
+        )
 
     def add_selected(self) -> None:
-        selected = self.available_list.selectedItems()
-        if not selected:
+        selected_paths = [
+            item.data(PATH_ROLE)
+            for item in self.available_list.selectedItems()
+        ]
+        if not selected_paths:
             return
 
-        for item in selected:
-            relative_path = item.data(QtCore.Qt.ItemDataRole.UserRole)
-            if relative_path and relative_path not in self._pending_paths:
+        for relative_path in selected_paths:
+            if relative_path in self._entries:
                 self._pending_paths.append(relative_path)
 
-        self._rebuild_lists()
+        self._rebuild_views(selected_paths)
 
-    def remove_selected(self) -> None:
-        selected = self.pending_list.selectedItems()
-        if not selected:
+    def assign_selected_to_date(self) -> None:
+        selected = self._selected_plan_files()
+        selected_pending = [
+            relative_path
+            for relative_path, kind, _day in selected
+            if kind == "pending"
+        ]
+        if not selected_pending or len(selected_pending) != len(selected):
             return
 
-        removing = {
-            item.data(QtCore.Qt.ItemDataRole.UserRole) for item in selected
+        day = self.date_edit.date().toString("yyyy-MM-dd")
+        selected_set = set(selected_pending)
+        moving = [
+            path for path in self._pending_paths if path in selected_set
+        ]
+        self._pending_paths = [
+            path for path in self._pending_paths if path not in selected_set
+        ]
+        self._scheduled_paths.setdefault(day, []).extend(moving)
+        self._rebuild_views(moving)
+
+    def unassign_selected(self) -> None:
+        selected = self._selected_plan_files()
+        scheduled = {
+            relative_path
+            for relative_path, kind, _day in selected
+            if kind == "scheduled"
         }
+        if not scheduled or len(scheduled) != len(selected):
+            return
+
+        for day in sorted(self._scheduled_paths):
+            self._scheduled_paths[day] = [
+                path
+                for path in self._scheduled_paths[day]
+                if path not in scheduled
+            ]
+        self._scheduled_paths = {
+            day: paths
+            for day, paths in self._scheduled_paths.items()
+            if paths
+        }
+
+        restored = [
+            relative_path
+            for relative_path, kind, day in selected
+            if kind == "scheduled"
+        ]
+        self._pending_paths.extend(restored)
+        self._rebuild_views(restored)
+
+    def move_selected(self, offset: int) -> None:
+        selected = self._selected_plan_files()
+        if len(selected) != 1:
+            return
+
+        relative_path, kind, day = selected[0]
+        if kind != "scheduled" or not day:
+            return
+
+        day_paths = self._scheduled_paths.get(day, [])
+        current_index = day_paths.index(relative_path)
+        target_index = current_index + offset
+        if not 0 <= target_index < len(day_paths):
+            return
+
+        day_paths[current_index], day_paths[target_index] = (
+            day_paths[target_index],
+            day_paths[current_index],
+        )
+        self._rebuild_views([relative_path])
+
+    def remove_selected_from_plan(self) -> None:
+        selected = self._selected_plan_files()
+        removing = {relative_path for relative_path, _kind, _day in selected}
+        if not removing:
+            return
+
         self._pending_paths = [
             path for path in self._pending_paths if path not in removing
         ]
-        self._rebuild_lists()
+        for day in list(self._scheduled_paths):
+            self._scheduled_paths[day] = [
+                path
+                for path in self._scheduled_paths[day]
+                if path not in removing
+            ]
+            if not self._scheduled_paths[day]:
+                del self._scheduled_paths[day]
 
-    def _rebuild_lists(self) -> None:
+        self._rebuild_views()
+
+    def _selected_plan_files(self) -> list[tuple[str, str, str | None]]:
+        selected_files: list[tuple[str, str, str | None]] = []
+        for item in self.plan_tree.selectedItems():
+            kind = item.data(0, KIND_ROLE)
+            if kind not in {"pending", "scheduled"}:
+                continue
+
+            relative_path = item.data(0, PATH_ROLE)
+            if not relative_path:
+                continue
+
+            day = item.data(0, DATE_ROLE) if kind == "scheduled" else None
+            selected_files.append((relative_path, kind, day))
+        return selected_files
+
+    def _rebuild_views(
+        self,
+        selected_paths: list[str] | None = None,
+    ) -> None:
+        selected_paths = set(selected_paths or [])
+        planned_paths = set(self._pending_paths)
+        for paths in self._scheduled_paths.values():
+            planned_paths.update(paths)
+
         self.available_list.clear()
-        self.pending_list.clear()
-
-        pending_set = set(self._pending_paths)
         ordered_paths = sorted(
             self._entries,
             key=lambda value: (
                 self._entries[value]["source_folder"].casefold(),
                 self._entries[value]["filename"].casefold(),
+                value.casefold(),
             ),
         )
-
         for relative_path in ordered_paths:
-            entry = self._entries[relative_path]
-            item = QtWidgets.QListWidgetItem(
-                f'{entry["filename"]}   [{entry["source_folder"] or "master"}]'
-            )
-            item.setData(QtCore.Qt.ItemDataRole.UserRole, relative_path)
-            item.setToolTip(relative_path)
+            if relative_path in planned_paths:
+                continue
 
-            if relative_path in pending_set:
-                self.pending_list.addItem(item)
-            else:
-                self.available_list.addItem(item)
+            item = QtWidgets.QListWidgetItem(
+                self._entry_label(relative_path)
+            )
+            item.setData(PATH_ROLE, relative_path)
+            item.setToolTip(relative_path)
+            self.available_list.addItem(item)
+
+        self.plan_tree.clear()
+
+        pending_group = QtWidgets.QTreeWidgetItem(
+            [f"Pendientes de fecha ({len(self._pending_paths)})"]
+        )
+        pending_group.setData(0, KIND_ROLE, "pending_group")
+        pending_group.setFlags(
+            pending_group.flags()
+            & ~QtCore.Qt.ItemFlag.ItemIsSelectable
+        )
+        self.plan_tree.addTopLevelItem(pending_group)
+
+        for relative_path in self._pending_paths:
+            item = QtWidgets.QTreeWidgetItem(
+                [self._entry_label(relative_path)]
+            )
+            item.setData(0, PATH_ROLE, relative_path)
+            item.setData(0, KIND_ROLE, "pending")
+            item.setToolTip(0, relative_path)
+            pending_group.addChild(item)
+
+        for day in sorted(self._scheduled_paths):
+            paths = self._scheduled_paths[day]
+            date_value = QtCore.QDate.fromString(day, "yyyy-MM-dd")
+            display_day = (
+                date_value.toString("dddd, d MMM yyyy")
+                if date_value.isValid()
+                else day
+            )
+            day_group = QtWidgets.QTreeWidgetItem(
+                [f"{display_day} ({len(paths)})"]
+            )
+            day_group.setData(0, KIND_ROLE, "day_group")
+            day_group.setData(0, DATE_ROLE, day)
+            day_group.setFlags(
+                day_group.flags()
+                & ~QtCore.Qt.ItemFlag.ItemIsSelectable
+            )
+            self.plan_tree.addTopLevelItem(day_group)
+
+            for relative_path in paths:
+                item = QtWidgets.QTreeWidgetItem(
+                    [self._entry_label(relative_path)]
+                )
+                item.setData(0, PATH_ROLE, relative_path)
+                item.setData(0, KIND_ROLE, "scheduled")
+                item.setData(0, DATE_ROLE, day)
+                item.setToolTip(0, f"{day}\n{relative_path}")
+                day_group.addChild(item)
+
+        self.plan_tree.expandAll()
+
+        if selected_paths:
+            for group_index in range(self.plan_tree.topLevelItemCount()):
+                group = self.plan_tree.topLevelItem(group_index)
+                for child_index in range(group.childCount()):
+                    child = group.child(child_index)
+                    if child.data(0, PATH_ROLE) in selected_paths:
+                        child.setSelected(True)
 
         self._update_counts()
         self._update_buttons()
 
     def _update_counts(self) -> None:
         self.available_count.setText(str(self.available_list.count()))
-        self.pending_count.setText(str(self.pending_list.count()))
+        pending_count = len(self._pending_paths)
+        scheduled_count = sum(
+            len(paths) for paths in self._scheduled_paths.values()
+        )
+        self.plan_summary_label.setText(
+            f"{scheduled_count} programados · {pending_count} pendientes"
+        )
 
     def _update_buttons(self) -> None:
-        self.add_button.setEnabled(bool(self.available_list.selectedItems()))
-        self.remove_button.setEnabled(bool(self.pending_list.selectedItems()))
+        selected = self._selected_plan_files() if hasattr(
+            self, "plan_tree"
+        ) else []
+        can_assign = bool(selected) and all(
+            kind == "pending" for _path, kind, _day in selected
+        )
+        can_unassign = bool(selected) and all(
+            kind == "scheduled" for _path, kind, _day in selected
+        )
+
+        self.add_button.setEnabled(
+            bool(self.available_list.selectedItems())
+        )
+        self.assign_button.setEnabled(can_assign)
+        self.unassign_button.setEnabled(can_unassign)
+        self.remove_button.setEnabled(bool(selected))
+
+        can_reorder = len(selected) == 1 and can_unassign
+        self.move_up_button.setEnabled(False)
+        self.move_down_button.setEnabled(False)
+        if can_reorder:
+            relative_path, _kind, day = selected[0]
+            day_paths = self._scheduled_paths.get(day or "", [])
+            if relative_path in day_paths:
+                index = day_paths.index(relative_path)
+                self.move_up_button.setEnabled(index > 0)
+                self.move_down_button.setEnabled(
+                    index < len(day_paths) - 1
+                )
 
     @property
     def pending_files(self) -> list[InventoryEntry]:
-        """Return the current session selection in insertion order."""
+        """Return files in the plan that have not been assigned a date."""
         return [
             self._entries[path]
             for path in self._pending_paths
             if path in self._entries
         ]
+
+    @property
+    def scheduled_days(self) -> dict[str, list[InventoryEntry]]:
+        """Return scheduled files grouped by ISO date, preserving each day's order."""
+        return {
+            day: [
+                self._entries[path]
+                for path in paths
+                if path in self._entries
+            ]
+            for day, paths in sorted(self._scheduled_paths.items())
+        }
+
+    @property
+    def schedule_records(self) -> list[dict[str, object]]:
+        """Return flat date/order/file records ready for Markdown persistence."""
+        records: list[dict[str, object]] = []
+        for day, paths in sorted(self._scheduled_paths.items()):
+            for order, relative_path in enumerate(paths, start=1):
+                if relative_path not in self._entries:
+                    continue
+                records.append(
+                    {
+                        "date": day,
+                        "order": order,
+                        "file": self._entries[relative_path],
+                    }
+                )
+        return records
