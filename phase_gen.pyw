@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from PyQt6 import QtGui
 
 import config
+from year_planner_storage import preserve_planner_section
 
 _strcmp_logical = ctypes.windll.shlwapi.StrCmpLogicalW
 
@@ -213,6 +214,9 @@ def main_all() -> int:
 
             # output_path = Path.cwd() / f"The_Year_{year}.md"
             output_path = BASE_ROOT / str(year) / wroad_folder / f"The_Year_{year}.md"
+            if output_path.exists():
+                previous_markdown = output_path.read_text(encoding="utf-8")
+                md = preserve_planner_section(md, previous_markdown)
             output_path.write_text(md, encoding="utf-8")
 
             print(str(output_path))
@@ -257,6 +261,12 @@ def main() -> int:
         wroad_folder.mkdir(parents=True, exist_ok=True)
 
         output_path = wroad_folder / f"The_Year_{year}.md"
+
+        # Conservar el bloque del planeador al regenerar el inventario.
+        previous_markdown = None
+        if output_path.exists():
+            previous_markdown = output_path.read_text(encoding="utf-8")
+            md = preserve_planner_section(md, previous_markdown)
 
         # Si existe preguntar si desea conservarlo como antiguo.
         if output_path.exists():
