@@ -233,7 +233,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             for relative_path in planned_paths - set(self._entries):
                 parts = relative_path.rsplit("/", 1)
                 filename = parts[-1]
-                source_folder = parts[0] if len(parts) == 2 else ""
+                source_folder = "/".join(parts[:-1]) if len(parts) > 1 else ""
                 self._entries[relative_path] = {
                     "path": str(Path(self.master_path) / relative_path),
                     "relative_path": relative_path,
@@ -244,7 +244,19 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 self._missing_paths.add(relative_path)
         except Exception as error:
             self._plan_load_error = str(error)
-            self.save_button.setEnabled(False)
+            for control in (
+                self.available_list,
+                self.plan_tree,
+                self.date_edit,
+                self.add_button,
+                self.assign_button,
+                self.move_up_button,
+                self.move_down_button,
+                self.unassign_button,
+                self.remove_button,
+                self.save_button,
+            ):
+                control.setEnabled(False)
             self.status_label.setText(
                 "No se pudo interpretar el plan guardado. La escritura está "
                 f"desactivada para evitar sobrescribirlo.\n{error}"
