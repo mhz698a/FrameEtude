@@ -22,19 +22,17 @@ import ctypes
 from pathlib import Path
 from collections import defaultdict
 
-from functools import cmp_to_key
-
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from PyQt6 import QtGui
 
 import config
+from year_planner_inventory import find_master_folder as find_year_master_folder
 from year_planner_storage import preserve_planner_section
 
 _strcmp_logical = ctypes.windll.shlwapi.StrCmpLogicalW
 
 
-BASE_ROOT = Path(r"E:\_Internal")
-root = os.path.join("E:\\", "_Internal")
+BASE_ROOT = Path(config.BASE_INTERNAL_ROOT).expanduser()
 
 STRUCT_BLOCK = '''```toml
 [title] = ""
@@ -58,12 +56,6 @@ STRUCT_BLOCK = '''```toml
 """
 ```'''
 
-def windows_sort_key(path: Path):
-    return path
-
-def windows_compare(a: Path, b: Path):
-    return _strcmp_logical(a.name, b.name)
-
 def ask_year() -> int:
     raw = input("Year: ").strip()
     if not raw.isdigit():
@@ -75,27 +67,8 @@ def ask_year() -> int:
 
 
 def find_master_folder(year: int) -> Path:
-    prefix = f"{year - 2003:02d}. "
-    year_dir = BASE_ROOT / str(year)
-
-    if not year_dir.exists():
-        raise FileNotFoundError(f"Year folder does not exist: {year_dir}")
-
-    candidates = [
-        p for p in year_dir.iterdir()
-        if p.is_dir() and "___[" in p.name and p.name.startswith(prefix)
-    ]
-
-    if not candidates:
-        raise FileNotFoundError(
-            f"No master folder found in {year_dir} with prefix {prefix!r} and '___['"
-        )
-
-    if len(candidates) > 1:
-        # Si por algún motivo hubiera más de uno, toma el primero ordenado.
-        candidates.sort(key=cmp_to_key(windows_compare))
-
-    return candidates[0]
+    """Use the same unambiguous master-folder resolver as the annual planner."""
+    return find_year_master_folder(year, base_root=BASE_ROOT)
 
 
 def is_valid_folder(folder: Path) -> bool:
@@ -207,7 +180,7 @@ def main_all() -> int:
             groups = collect_folders_with_mp4(master_dir)
             md = render_markdown(year, master_dir, groups)
 
-            year_path = os.path.join(root, str(year))
+            year_path = BASE_ROOT / str(year)
             prefix = f"{int(year) - 2003:02d}"
             master = [f for f in os.listdir(year_path) if f.startswith(f"{prefix}. ___[")]
             wroad_folder = Path(master[0]) / f"{prefix}. wroad"
