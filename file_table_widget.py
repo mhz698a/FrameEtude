@@ -20,6 +20,11 @@ from year_planner_inventory import find_master_folder
 from year_planner_storage import load_virtual_files, save_virtual_files
 from virtual_file_dialog import VirtualFileDialog
 
+
+VIRTUAL_FILE_ROLE = QtCore.Qt.ItemDataRole.UserRole.value + 1
+VIRTUAL_FILE_BACKGROUND = QtGui.QColor("#765A00")
+VIRTUAL_FILE_FOREGROUND = QtGui.QColor("#FFF1B8")
+
 try:
     from mutagen.mp4 import MP4
 except Exception:
@@ -111,6 +116,8 @@ class FileTableWidget(QtWidgets.QTableWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._folder_cache: dict[str, list[dict[str, Any]]] = {}
+        self._virtual_file_records: dict[str, dict[str, Any]] = {}
+        self._virtual_file_load_error = ""
         self._duration_cache: dict[str, str] = {}
         self._audio_cache: dict[str, str] = {}
         self._audio_threads: list[AudioFetchThread] = []
@@ -295,6 +302,8 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self.clearSelection()
         self.setCurrentCell(-1, -1)
         self.setRowCount(0)
+        self._virtual_file_records.clear()
+        self._virtual_file_load_error = ""
         self.row_count_changed.emit(0)
         self._sync_scrollbars()
 
@@ -425,11 +434,238 @@ class FileTableWidget(QtWidgets.QTableWidget):
             self._folder_cache[folder_path] = rows
 
         self._save_header_state()
-        self._sync_scrollbars()
-        self.row_count_changed.emit(len(rows))
         self._start_duration_fetch(rows)
         if self._audio_enabled:
             self._start_audio_fetch(rows)
+
+        self._append_virtual_file_rows(generation, folder_path)
+        self._sync_scrollbars()
+        self.row_count_changed.emit(self.rowCount())
+
+    def _virtual_file_folder_key(
+        self,
+        relative_folder: str,
+    ) -> str:
+        normalized = str(relative_folder or "").replace("\\", "/").strip("/")
+        if normalized == ".":
+            normalized = ""
+        return os.path.normcase(normalized).casefold()
+
+    def _append_virtual_file_record(
+        self,
+        record: dict[str, Any],
+        master_path: Path,
+        current_relative_folder: str,
+    ) -> None:
+        if record.get("status") not in {"pending", "conflict"}:
+            return
+
+        if self._virtual_file_folder_key(
+            record.get("relative_folder", "")
+        ) != self._virtual_file_folder_key(current_relative_folder):
+            return
+
+        record_id = str(record.get("id", "")).strip()
+        if not record_id or record_id in self._virtual_file_records:
+            return
+
+        row_data = self._empty_row()
+        row_data["filename"] = str(record.get("filename", ""))
+        metadata = record.get("metadata", {})
+        if isinstance(metadata, dict):
+            for key, value in metadata.items():
+                if key in {column_key for _label, column_key in self.COLUMNS}:
+                    row_data[key] = str(value or "")
+
+        row_index = self._append_row_data(
+            row_data,
+            virtual_file_id=record_id,
+        )
+        self._virtual_file_records[record_id] = dict(record)
+
+        filename_item = self.item(row_index, self._filename_column())
+        if filename_item is not None:
+            expected_path = (
+                master_path / str(record.get("relative_folder", ""))
+                / str(record.get("filename", ""))
+            )
+            status_text = (
+                "Conflicto de asociación"
+                if record.get("status") == "conflict"
+                else "Pendiente de recibir"
+            )
+            tooltip = (
+                f"ARCHIVO FICTICIO — {status_text}\n"
+                f"Ruta prevista: {expected_path}\n"
+                f"ID: {record_id}"
+            )
+            for column in range(self.columnCount()):
+                item = self.item(row_index, column)
+                if item is None:
+                    continue
+                item.setBackground(VIRTUAL_FILE_BACKGROUND)
+                item.setForeground(VIRTUAL_FILE_FOREGROUND)
+                item.setToolTip(tooltip)
+
+    def _append_virtual_file_rows(
+        self,
+        generation: int,
+        folder_path: str,
+    ) -> None:
+        if (
+            generation != self._folder_load_generation
+            or folder_path != self._current_folder
+        ):
+            return
+
+        year = self._selected_year_full()
+        if not year:
+            return
+
+        try:
+            master_path = find_master_folder(
+                year,
+                base_root=config.BASE_INTERNAL_ROOT,
+            ).expanduser().resolve()
+            current_path = Path(folder_path).expanduser().resolve()
+            current_relative_folder = current_path.relative_to(
+                master_path
+            ).as_posix()
+            if current_relative_folder == ".":
+                current_relative_folder = ""
+
+            stored = load_virtual_files(
+                year,
+                master_path=master_path,
+            )
+            records = stored.get("virtual_files", [])
+            self._virtual_file_load_error = ""
+
+            for record in records:
+                self._append_virtual_file_record(
+                    dict(record),
+                    master_path,
+                    current_relative_folder,
+                )
+        except Exception as error:
+            self._virtual_file_load_error = str(error)
+
+    def _virtual_file_id_for_row(self, row: int) -> str:
+        filename_item = self.item(row, self._filename_column())
+        if filename_item is None:
+            return ""
+        value = filename_item.data(VIRTUAL_FILE_ROLE)
+        return str(value or "").strip()
+
+    def _is_virtual_file_row(self, row: int) -> bool:
+        return bool(self._virtual_file_id_for_row(row))
+
+    def _save_virtual_file_cell(
+        self,
+        row: int,
+        column: int,
+        value: str,
+    ) -> bool:
+        record_id = self._virtual_file_id_for_row(row)
+        record = self._virtual_file_records.get(record_id)
+        if not record or column < 0 or column >= self.columnCount():
+            return False
+
+        key = self.COLUMNS[column][1]
+        if key in {"audio", "duration"}:
+            return False
+
+        try:
+            year = self._selected_year_full()
+            if not year:
+                raise ValueError("No hay un año válido seleccionado.")
+
+            _year, master_path, _folder = self._virtual_file_context()
+            stored = load_virtual_files(year, master_path=master_path)
+            records = [dict(item) for item in stored["virtual_files"]]
+            target = next(
+                (item for item in records if item.get("id") == record_id),
+                None,
+            )
+            if target is None:
+                raise ValueError(
+                    "El archivo ficticio ya no existe en el documento anual."
+                )
+
+            if key == "filename":
+                new_filename = str(value).strip()
+                if any(
+                    item.get("id") != record_id
+                    and str(item.get("filename", "")).casefold()
+                    == new_filename.casefold()
+                    for item in records
+                ):
+                    raise ValueError(
+                        "Ya existe otro archivo ficticio con ese nombre en el año."
+                    )
+
+                expected_folder = (
+                    master_path / str(target.get("relative_folder", ""))
+                ).resolve()
+                expected_folder.relative_to(master_path)
+                if (expected_folder / new_filename).exists():
+                    raise FileExistsError(
+                        "Ya existe un archivo real con el nombre indicado."
+                    )
+                target["filename"] = new_filename
+            else:
+                metadata = dict(target.get("metadata", {}))
+                metadata[key] = str(value)
+                target["metadata"] = metadata
+
+            save_virtual_files(
+                year,
+                records,
+                master_path=master_path,
+            )
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "No se pudo actualizar el archivo ficticio",
+                str(error),
+            )
+            return False
+
+        self._virtual_file_records[record_id] = dict(target)
+        item = self.item(row, column)
+        if item is not None:
+            item.setText(
+                str(target.get("filename", ""))
+                if key == "filename"
+                else str(target.get("metadata", {}).get(key, ""))
+            )
+        return True
+
+    def _edit_virtual_file_cell(
+        self,
+        row: int,
+        column: int,
+        item: QtWidgets.QTableWidgetItem,
+    ) -> None:
+        if column < 0 or column >= self.columnCount():
+            return
+
+        key = self.COLUMNS[column][1]
+        if key in {"audio", "duration"}:
+            return
+
+        header_item = self.horizontalHeaderItem(column)
+        label = header_item.text() if header_item else "Valor"
+        value, accepted = QtWidgets.QInputDialog.getText(
+            self,
+            "Editar archivo ficticio",
+            label,
+            text=item.text(),
+        )
+        if not accepted:
+            return
+
+        self._save_virtual_file_cell(row, column, value)
 
     def stop_folder_loading(self) -> None:
         """Cancel folder and cached-row loading before the table is destroyed."""
@@ -450,7 +686,12 @@ class FileTableWidget(QtWidgets.QTableWidget):
             if audio_thread.isRunning():
                 audio_thread.wait()
 
-    def _append_row_data(self, row_data: dict[str, Any]) -> None:
+    def _append_row_data(
+        self,
+        row_data: dict[str, Any],
+        *,
+        virtual_file_id: str = "",
+    ) -> int:
         path = self._safe_text(row_data.get("full_path", ""))
         if self._audio_enabled and path in self._audio_cache:
             row_data["audio"] = self._audio_cache[path]
@@ -465,7 +706,17 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 QtCore.Qt.ItemDataRole.UserRole,
                 row_data.get("full_path", "") if key == "filename" else row_data.get(key, ""),
             )
+            if virtual_file_id:
+                item.setData(VIRTUAL_FILE_ROLE, virtual_file_id)
             self.setItem(row_index, column, item)
+
+        if virtual_file_id:
+            for column in range(self.columnCount()):
+                item = self.item(row_index, column)
+                if item is not None:
+                    item.setBackground(VIRTUAL_FILE_BACKGROUND)
+                    item.setForeground(VIRTUAL_FILE_FOREGROUND)
+        return row_index
 
     def _sync_scrollbars(self):
         self.setVerticalScrollBarPolicy(
