@@ -4,6 +4,7 @@ import os
 import re
 import stat
 import tempfile
+import uuid
 from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import TypedDict
@@ -14,6 +15,11 @@ from year_planner_inventory import find_master_folder
 
 START_MARKER = "<!-- FRAMEETUDE:YEAR-PLANNER:START -->"
 END_MARKER = "<!-- FRAMEETUDE:YEAR-PLANNER:END -->"
+VIRTUAL_FILES_START_MARKER = "<!-- FRAMEETUDE:VIRTUAL-FILES:START -->"
+VIRTUAL_FILES_END_MARKER = "<!-- FRAMEETUDE:VIRTUAL-FILES:END -->"
+VIRTUAL_VIDEO_EXTENSIONS = frozenset(
+    {".mp4", ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".flv"}
+)
 PENDING_HEADING = "### Pendientes de fecha"
 _TICK = chr(96)
 _CODE_ITEM_RE = re.compile(
@@ -30,6 +36,18 @@ class YearPlan(TypedDict):
     markdown_path: str
     pending_paths: list[str]
     scheduled_paths: dict[str, list[str]]
+
+
+class VirtualFileRecord(TypedDict):
+    """Metadata reserved for a video that has not arrived yet."""
+
+    id: str
+    year: str
+    filename: str
+    relative_folder: str
+    metadata: dict[str, str]
+    status: str
+    matched_path: str
 
 
 def _normalize_year(year: int | str) -> str:
@@ -86,24 +104,47 @@ def resolve_year_markdown_path(
     return wroad_dir / f"The_Year_{year_text}.md"
 
 
-def _find_managed_section(markdown: str) -> tuple[int, int] | None:
+def _find_marked_section(
+    markdown: str,
+    start_marker: str,
+    end_marker: str,
+    section_name: str,
+) -> tuple[int, int] | None:
     starts = [
         match.start()
-        for match in re.finditer(re.escape(START_MARKER), markdown)
+        for match in re.finditer(re.escape(start_marker), markdown)
     ]
     ends = [
         match.start()
-        for match in re.finditer(re.escape(END_MARKER), markdown)
+        for match in re.finditer(re.escape(end_marker), markdown)
     ]
 
     if not starts and not ends:
         return None
     if len(starts) != 1 or len(ends) != 1 or ends[0] < starts[0]:
         raise ValueError(
-            "La sección administrada del planeador está incompleta o duplicada. "
-            "No se modificó el Markdown."
+            f"La sección administrada de {section_name} está incompleta o "
+            "duplicada. No se modificó el Markdown."
         )
-    return starts[0], ends[0] + len(END_MARKER)
+    return starts[0], ends[0] + len(end_marker)
+
+
+def _find_managed_section(markdown: str) -> tuple[int, int] | None:
+    return _find_marked_section(
+        markdown,
+        START_MARKER,
+        END_MARKER,
+        "planeador",
+    )
+
+
+def _find_virtual_files_section(markdown: str) -> tuple[int, int] | None:
+    return _find_marked_section(
+        markdown,
+        VIRTUAL_FILES_START_MARKER,
+        VIRTUAL_FILES_END_MARKER,
+        "archivos ficticios",
+    )
 
 
 def extract_planner_section(markdown: str) -> str | None:
@@ -138,15 +179,55 @@ def merge_planner_section(markdown: str, section: str) -> str:
         separator = newline * 2
     return markdown + separator + normalized_section + newline
 
+def extract_virtual_files_section(markdown: str) -> str | None:
+    """Return the complete marked virtual-file block without altering it."""
+    bounds = _find_virtual_files_section(markdown)
+    if bounds is None:
+        return None
+    start, end = bounds
+    return markdown[start:end]
+
+
+def merge_virtual_files_section(markdown: str, section: str) -> str:
+    """Replace or append only the virtual-file block."""
+    newline = "\\r\\n" if "\\r\\n" in markdown else "\\n"
+    normalized_section = section.replace("\\r\\n", "\\n").replace("\\n", newline)
+    bounds = _find_virtual_files_section(markdown)
+    if bounds is not None:
+        start, end = bounds
+        return markdown[:start] + normalized_section + markdown[end:]
+
+    if not markdown:
+        return normalized_section + newline
+
+    if markdown.endswith(newline * 2):
+        separator = ""
+    elif markdown.endswith(newline):
+        separator = newline
+    else:
+        separator = newline * 2
+    return markdown + separator + normalized_section + newline
+
+
 def preserve_planner_section(
     generated_markdown: str,
     previous_markdown: str,
 ) -> str:
-    """Carry the saved planner block into freshly generated inventory Markdown."""
-    section = extract_planner_section(previous_markdown)
-    if section is None:
-        return generated_markdown
-    return merge_planner_section(generated_markdown, section)
+    """Carry both managed planner blocks into freshly generated inventory Markdown."""
+    planner_section = extract_planner_section(previous_markdown)
+    if planner_section is not None:
+        generated_markdown = merge_planner_section(
+            generated_markdown,
+            planner_section,
+        )
+
+    virtual_section = extract_virtual_files_section(previous_markdown)
+    if virtual_section is not None:
+        generated_markdown = merge_virtual_files_section(
+            generated_markdown,
+            virtual_section,
+        )
+    return generated_markdown
 
 def _validate_relative_path(value: str) -> str:
     path_text = str(value).replace("\\", "/")
@@ -303,6 +384,285 @@ def parse_planner_section(
         raise ValueError("El Markdown contiene archivos duplicados en el plan.")
 
     return pending, scheduled
+
+
+def _validate_relative_folder(value: str) -> str:
+    folder = str(value or "").replace("\\\\", "/").strip("/")
+    if not folder:
+        return ""
+    return _validate_relative_path(folder)
+
+
+def _validate_virtual_file_record(
+    value: dict[str, object],
+    year: int | str,
+) -> VirtualFileRecord:
+    year_text = _normalize_year(year)
+    if not isinstance(value, dict):
+        raise ValueError("Cada archivo ficticio debe ser un objeto.")
+
+    identifier = str(value.get("id", "")).strip().lower()
+    try:
+        identifier = uuid.UUID(identifier).hex
+    except (ValueError, AttributeError) as error:
+        raise ValueError("El identificador del archivo ficticio no es válido.") from error
+
+    record_year = _normalize_year(str(value.get("year", year_text)))
+    if record_year != year_text:
+        raise ValueError(
+            f"El archivo ficticio {identifier} pertenece al año {record_year}, "
+            f"no al año activo {year_text}."
+        )
+
+    filename = str(value.get("filename", "")).strip()
+    if (
+        not filename
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\\\" in filename
+        or ":" in filename
+        or "\\x00" in filename
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"Nombre de archivo ficticio inválido: {filename!r}")
+    if Path(filename).suffix.lower() not in VIRTUAL_VIDEO_EXTENSIONS:
+        raise ValueError(
+            f"Extensión no admitida para un archivo ficticio: {filename!r}"
+        )
+
+    relative_folder = _validate_relative_folder(
+        str(value.get("relative_folder", ""))
+    )
+    raw_metadata = value.get("metadata", {})
+    if not isinstance(raw_metadata, dict):
+        raise ValueError(f"Los metadatos de {filename} deben ser un objeto.")
+
+    metadata: dict[str, str] = {}
+    for raw_key, raw_value in raw_metadata.items():
+        key = str(raw_key).strip()
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", key):
+            raise ValueError(f"Clave de metadatos inválida: {key!r}")
+        if not isinstance(raw_value, str):
+            raise ValueError(
+                f"El valor de metadatos '{key}' debe ser texto."
+            )
+        if "\\x00" in raw_value:
+            raise ValueError(f"El valor de metadatos '{key}' contiene caracteres inválidos.")
+        metadata[key] = raw_value
+
+    status = str(value.get("status", "pending")).strip().lower()
+    if status not in {"pending", "matched", "conflict"}:
+        raise ValueError(f"Estado de archivo ficticio inválido: {status!r}")
+
+    matched_path = str(value.get("matched_path", "")).strip()
+    if matched_path:
+        matched_path = _validate_relative_path(matched_path)
+    if status == "matched" and not matched_path:
+        raise ValueError(
+            f"El archivo ficticio {filename} figura como asociado pero no tiene ruta real."
+        )
+
+    return {
+        "id": identifier,
+        "year": year_text,
+        "filename": filename,
+        "relative_folder": relative_folder,
+        "metadata": metadata,
+        "status": status,
+        "matched_path": matched_path,
+    }
+
+
+def new_virtual_file_record(
+    year: int | str,
+    filename: str,
+    relative_folder: str = "",
+    metadata: dict[str, str] | None = None,
+) -> VirtualFileRecord:
+    """Create and validate a pending virtual-file record."""
+    record: dict[str, object] = {
+        "id": uuid.uuid4().hex,
+        "year": _normalize_year(year),
+        "filename": filename,
+        "relative_folder": relative_folder,
+        "metadata": dict(metadata or {}),
+        "status": "pending",
+        "matched_path": "",
+    }
+    return _validate_virtual_file_record(record, year)
+
+
+def render_virtual_files_section(
+    year: int | str,
+    virtual_files: list[dict[str, object]],
+) -> str:
+    """Render all virtual-file definitions into their independent Markdown block."""
+    year_text = _normalize_year(year)
+    normalized = [
+        _validate_virtual_file_record(record, year_text)
+        for record in virtual_files
+    ]
+    identifiers = [record["id"] for record in normalized]
+    if len(identifiers) != len(set(identifiers)):
+        raise ValueError("Hay identificadores duplicados en los archivos ficticios.")
+
+    payload = json.dumps(
+        normalized,
+        ensure_ascii=False,
+        indent=2,
+        sort_keys=True,
+    )
+    return "\\n".join(
+        [
+            VIRTUAL_FILES_START_MARKER,
+            "## Archivos ficticios",
+            "",
+            "~~~json",
+            payload,
+            "~~~",
+            VIRTUAL_FILES_END_MARKER,
+        ]
+    )
+
+
+def parse_virtual_files_section(
+    markdown: str,
+    year: int | str,
+) -> list[VirtualFileRecord]:
+    """Parse and validate virtual-file definitions from the annual Markdown."""
+    section = extract_virtual_files_section(markdown)
+    if section is None:
+        return []
+
+    match = re.fullmatch(
+        r"\\s*" + re.escape(VIRTUAL_FILES_START_MARKER)
+        + r"\\s*## Archivos ficticios\\s*~~~json\\s*(.*?)\\s*~~~\\s*"
+        + re.escape(VIRTUAL_FILES_END_MARKER) + r"\\s*",
+        section,
+        flags=re.DOTALL,
+    )
+    if not match:
+        raise ValueError(
+            "El bloque de archivos ficticios tiene un formato inválido. "
+            "No se modificó el Markdown."
+        )
+
+    try:
+        payload = json.loads(match.group(1))
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"El JSON de archivos ficticios está dañado: {error}"
+        ) from error
+
+    if not isinstance(payload, list):
+        raise ValueError("El bloque de archivos ficticios debe contener una lista.")
+
+    records = [
+        _validate_virtual_file_record(record, year)
+        for record in payload
+    ]
+    identifiers = [record["id"] for record in records]
+    if len(identifiers) != len(set(identifiers)):
+        raise ValueError("El Markdown contiene identificadores ficticios duplicados.")
+    return records
+
+
+def load_virtual_files(
+    year: int | str,
+    master_path: str | Path | None = None,
+    base_root: str | Path | None = None,
+) -> dict[str, object]:
+    """Load virtual-file records from the same The_Year_{year}.md document."""
+    year_text = _normalize_year(year)
+    markdown_path = resolve_year_markdown_path(
+        year_text,
+        master_path=master_path,
+        base_root=base_root,
+    )
+    if markdown_path.exists():
+        try:
+            with markdown_path.open("r", encoding="utf-8", newline="") as stream:
+                markdown = stream.read()
+        except OSError as error:
+            raise OSError(
+                f"No se pudo leer el registro de archivos ficticios: {markdown_path}"
+            ) from error
+    else:
+        markdown = ""
+
+    return {
+        "year": year_text,
+        "markdown_path": str(markdown_path),
+        "virtual_files": parse_virtual_files_section(markdown, year_text),
+    }
+
+
+def save_virtual_files(
+    year: int | str,
+    virtual_files: list[dict[str, object]],
+    master_path: str | Path | None = None,
+    base_root: str | Path | None = None,
+) -> Path:
+    """Atomically save virtual-file definitions without touching the planner block."""
+    year_text = _normalize_year(year)
+    markdown_path = resolve_year_markdown_path(
+        year_text,
+        master_path=master_path,
+        base_root=base_root,
+    )
+    section = render_virtual_files_section(year_text, virtual_files)
+
+    if markdown_path.exists():
+        try:
+            with markdown_path.open("r", encoding="utf-8", newline="") as stream:
+                markdown = stream.read()
+        except OSError as error:
+            raise OSError(
+                f"No se pudo leer el documento antes de guardar los archivos ficticios: "
+                f"{markdown_path}"
+            ) from error
+    else:
+        markdown = f"# The Year {year_text}\\n"
+
+    updated_markdown = merge_virtual_files_section(markdown, section)
+    markdown_path.parent.mkdir(parents=True, exist_ok=True)
+
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            prefix=f".{markdown_path.name}.",
+            suffix=".tmp",
+            dir=markdown_path.parent,
+            delete=False,
+        ) as stream:
+            temp_path = Path(stream.name)
+            stream.write(updated_markdown)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        if markdown_path.exists():
+            os.chmod(
+                temp_path,
+                stat.S_IMODE(markdown_path.stat().st_mode),
+            )
+        os.replace(temp_path, markdown_path)
+        temp_path = None
+    except OSError as error:
+        raise OSError(
+            f"No se pudieron guardar los archivos ficticios en {markdown_path}: {error}"
+        ) from error
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return markdown_path
+
 
 def load_year_plan(
     year: int | str,
