@@ -244,8 +244,12 @@ class FileTableWidget(QtWidgets.QTableWidget):
         return row
 
     def invalidate_folder(self, folder_path: str):
-        self._folder_cache.pop(folder_path, None)
         folder_key = os.path.normcase(os.path.abspath(folder_path))
+        for cached_folder in tuple(self._folder_cache):
+            cached_key = os.path.normcase(os.path.abspath(cached_folder))
+            if cached_key == folder_key:
+                self._folder_cache.pop(cached_folder, None)
+
         for cached_path in tuple(self._audio_cache):
             cached_folder = os.path.normcase(
                 os.path.abspath(os.path.dirname(cached_path))
