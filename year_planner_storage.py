@@ -190,8 +190,8 @@ def extract_virtual_files_section(markdown: str) -> str | None:
 
 def merge_virtual_files_section(markdown: str, section: str) -> str:
     """Replace or append only the virtual-file block."""
-    newline = "\\r\\n" if "\\r\\n" in markdown else "\\n"
-    normalized_section = section.replace("\\r\\n", "\\n").replace("\\n", newline)
+    newline = "\r\n" if "\r\n" in markdown else "\n"
+    normalized_section = section.replace("\r\n", "\n").replace("\n", newline)
     bounds = _find_virtual_files_section(markdown)
     if bounds is not None:
         start, end = bounds
@@ -387,7 +387,7 @@ def parse_planner_section(
 
 
 def _validate_relative_folder(value: str) -> str:
-    folder = str(value or "").replace("\\\\", "/").strip("/")
+    folder = str(value or "").replace("\\", "/").strip()
     if not folder:
         return ""
     return _validate_relative_path(folder)
@@ -419,9 +419,9 @@ def _validate_virtual_file_record(
         not filename
         or filename in {".", ".."}
         or "/" in filename
-        or "\\\\" in filename
+        or "\\" in filename
         or ":" in filename
-        or "\\x00" in filename
+        or "\x00" in filename
         or Path(filename).name != filename
     ):
         raise ValueError(f"Nombre de archivo ficticio inválido: {filename!r}")
@@ -446,7 +446,7 @@ def _validate_virtual_file_record(
             raise ValueError(
                 f"El valor de metadatos '{key}' debe ser texto."
             )
-        if "\\x00" in raw_value:
+        if "\x00" in raw_value:
             raise ValueError(f"El valor de metadatos '{key}' contiene caracteres inválidos.")
         metadata[key] = raw_value
 
@@ -512,7 +512,7 @@ def render_virtual_files_section(
         indent=2,
         sort_keys=True,
     )
-    return "\\n".join(
+    return "\n".join(
         [
             VIRTUAL_FILES_START_MARKER,
             "## Archivos ficticios",
@@ -535,9 +535,9 @@ def parse_virtual_files_section(
         return []
 
     match = re.fullmatch(
-        r"\\s*" + re.escape(VIRTUAL_FILES_START_MARKER)
-        + r"\\s*## Archivos ficticios\\s*~~~json\\s*(.*?)\\s*~~~\\s*"
-        + re.escape(VIRTUAL_FILES_END_MARKER) + r"\\s*",
+        r"\s*" + re.escape(VIRTUAL_FILES_START_MARKER)
+        + r"\s*## Archivos ficticios\s*~~~json\s*(.*?)\s*~~~\s*"
+        + re.escape(VIRTUAL_FILES_END_MARKER) + r"\s*",
         section,
         flags=re.DOTALL,
     )
@@ -622,7 +622,7 @@ def save_virtual_files(
                 f"{markdown_path}"
             ) from error
     else:
-        markdown = f"# The Year {year_text}\\n"
+        markdown = f"# The Year {year_text}\n"
 
     updated_markdown = merge_virtual_files_section(markdown, section)
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
