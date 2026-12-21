@@ -21,6 +21,8 @@ VIRTUAL_FILES_END_MARKER = "<!-- FRAMEETUDE:VIRTUAL-FILES:END -->"
 VIRTUAL_VIDEO_EXTENSIONS = frozenset(
     {".mp4", ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".flv"}
 )
+VIRTUAL_PLAN_PATH_PREFIX = "__frameetude_virtual__"
+VIRTUAL_PLAN_PATH_SUFFIX = ".virtual"
 PENDING_HEADING = "### Pendientes de fecha"
 _TICK = chr(96)
 _CODE_ITEM_RE = re.compile(
@@ -385,6 +387,36 @@ def parse_planner_section(
         raise ValueError("El Markdown contiene archivos duplicados en el plan.")
 
     return pending, scheduled
+
+
+def virtual_plan_path(record_id: str) -> str:
+    """Return a stable, non-file path used to store a virtual item in the plan."""
+    try:
+        identifier = uuid.UUID(str(record_id)).hex
+    except (ValueError, AttributeError) as error:
+        raise ValueError("El ID del archivo ficticio no es válido.") from error
+    return (
+        f"{VIRTUAL_PLAN_PATH_PREFIX}/"
+        f"{identifier}{VIRTUAL_PLAN_PATH_SUFFIX}"
+    )
+
+
+def virtual_file_id_from_plan_path(relative_path: str) -> str | None:
+    """Return the virtual-file ID for a reserved planner reference, if valid."""
+    normalized = str(relative_path or "").replace("\\", "/")
+    parts = PurePosixPath(normalized).parts
+    if (
+        len(parts) != 2
+        or parts[0] != VIRTUAL_PLAN_PATH_PREFIX
+        or not parts[1].endswith(VIRTUAL_PLAN_PATH_SUFFIX)
+    ):
+        return None
+
+    identifier_text = parts[1][:-len(VIRTUAL_PLAN_PATH_SUFFIX)]
+    try:
+        return uuid.UUID(identifier_text).hex
+    except (ValueError, AttributeError):
+        return None
 
 
 def _validate_relative_folder(value: str) -> str:
