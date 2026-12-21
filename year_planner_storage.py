@@ -241,6 +241,11 @@ def parse_planner_section(
     section = extract_planner_section(markdown)
     if section is None:
         return [], {}
+    if section.count(PENDING_HEADING) != 1:
+        raise ValueError(
+            "La sección del planeador debe contener exactamente un bloque "
+            "de pendientes. No se modificó el Markdown."
+        )
 
     pending: list[str] = []
     scheduled: dict[str, list[str]] = {}
@@ -261,19 +266,33 @@ def parse_planner_section(
             mode = "scheduled"
             continue
 
+        if stripped.startswith("### "):
+            raise ValueError(
+                f"Encabezado de día inválido en el plan: {stripped}"
+            )
         if stripped.startswith("#"):
             mode = None
             active_day = None
             continue
 
         if mode == "pending":
+            if not stripped or stripped == "_Ninguno._":
+                continue
             match = _CODE_ITEM_RE.fullmatch(line)
-            if match:
-                pending.append(_decode_code_item(match))
+            if not match:
+                raise ValueError(
+                    f"Elemento pendiente con formato inválido: {stripped}"
+                )
+            pending.append(_decode_code_item(match))
         elif mode == "scheduled" and active_day is not None:
+            if not stripped or stripped == "_Sin archivos programados._":
+                continue
             match = _NUMBERED_ITEM_RE.fullmatch(line)
-            if match:
-                scheduled[active_day].append(_decode_code_item(match))
+            if not match:
+                raise ValueError(
+                    f"Elemento programado con formato inválido: {stripped}"
+                )
+            scheduled[active_day].append(_decode_code_item(match))
 
     all_paths = list(pending)
     for paths in scheduled.values():
@@ -282,7 +301,6 @@ def parse_planner_section(
         raise ValueError("El Markdown contiene archivos duplicados en el plan.")
 
     return pending, scheduled
-
 
 def load_year_plan(
     year: int | str,
