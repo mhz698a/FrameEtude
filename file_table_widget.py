@@ -650,8 +650,8 @@ class FileTableWidget(QtWidgets.QTableWidget):
             else "Pendiente de recibir"
         )
         tooltip = (
-            f"ARCHIVO FICTICIO — {status_text}\\n"
-            f"Ruta prevista: {expected_path}\\n"
+            f"ARCHIVO FICTICIO — {status_text}\n"
+            f"Ruta prevista: {expected_path}\n"
             f"ID: {record_id}"
         )
         for current_column in range(self.columnCount()):
