@@ -1259,6 +1259,10 @@ class FileTableWidget(QtWidgets.QTableWidget):
         if key in ("audio", "duration"):
             return
 
+        if self._is_virtual_file_row(row):
+            self._edit_virtual_file_cell(row, column, item)
+            return
+
         path = self._path_for_row(row)
         if not path:
             return
@@ -1287,7 +1291,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
     def paste_from_current_cell(self):
         row = self.currentRow()
         column = self.currentColumn()
-        if row < 0 or column < 0:
+        if row < 0 or column < 0 or self._is_virtual_file_row(row):
             return
         self._paste_from_start(row, column)
 
@@ -1521,6 +1525,14 @@ class FileTableWidget(QtWidgets.QTableWidget):
             )
             return
 
+        self._append_virtual_file_record(
+            record,
+            master_path,
+            relative_folder,
+        )
+        self._sync_scrollbars()
+        self.row_count_changed.emit(self.rowCount())
+
         QtWidgets.QMessageBox.information(
             self,
             "Archivo ficticio creado",
@@ -1590,7 +1602,31 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 )
 
                 self.setCurrentCell(index.row(), index.column())
-                
+
+                if self._is_virtual_file_row(index.row()):
+                    if logical_key not in ("audio", "duration"):
+                        menu.addAction(
+                            "Editar esta celda",
+                            self.edit_current_cell,
+                        )
+                    menu.addAction("Copiar celda", self.copy_current_cell)
+                    menu.addAction("Copiar fila", self.copy_current_row)
+                    menu.addSeparator()
+                    menu.addAction(
+                        "Copiar columna completa",
+                        lambda col=logical_col: self.copy_column(
+                            col,
+                            include_header=True,
+                        ),
+                    )
+                    menu.addAction(
+                        "Copiar tabla con encabezados",
+                        lambda: self.copy_all(True),
+                    )
+                    menu.exec(event.globalPos())
+                    event.accept()
+                    return
+
                 if logical_key not in ("audio", "duration"):
                     menu.addAction("Editar esta celda", self.edit_current_cell)
                     menu.addAction("Pegar datos desde esta celda", self.paste_from_current_cell)
