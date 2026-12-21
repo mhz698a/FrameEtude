@@ -15,7 +15,6 @@ prefix = f"{int(year) - 2003:02d}. "
 
 from __future__ import annotations
 
-import os
 import sys
 import traceback
 import ctypes
@@ -27,7 +26,10 @@ from PyQt6 import QtGui
 
 import config
 from year_planner_inventory import find_master_folder as find_year_master_folder
-from year_planner_storage import preserve_planner_section
+from year_planner_storage import (
+    preserve_planner_section,
+    resolve_year_markdown_path,
+)
 
 _strcmp_logical = ctypes.windll.shlwapi.StrCmpLogicalW
 
@@ -180,13 +182,11 @@ def main_all() -> int:
             groups = collect_folders_with_mp4(master_dir)
             md = render_markdown(year, master_dir, groups)
 
-            year_path = BASE_ROOT / str(year)
-            prefix = f"{int(year) - 2003:02d}"
-            master = [f for f in os.listdir(year_path) if f.startswith(f"{prefix}. ___[")]
-            wroad_folder = Path(master[0]) / f"{prefix}. wroad"
-
-            # output_path = Path.cwd() / f"The_Year_{year}.md"
-            output_path = BASE_ROOT / str(year) / wroad_folder / f"The_Year_{year}.md"
+            output_path = resolve_year_markdown_path(
+                year,
+                master_path=master_dir,
+            )
+            output_path.parent.mkdir(parents=True, exist_ok=True)
             if output_path.exists():
                 previous_markdown = output_path.read_text(encoding="utf-8")
                 md = preserve_planner_section(md, previous_markdown)
@@ -222,18 +222,11 @@ def main() -> int:
         groups = collect_folders_with_mp4(master_dir)
         md = render_markdown(year, master_dir, groups)
 
-        year_path = BASE_ROOT / str(year)
-        prefix = f"{year - 2003:02d}"
-
-        master = next(
-            f for f in os.listdir(year_path)
-            if f.startswith(f"{prefix}. ___[")
+        output_path = resolve_year_markdown_path(
+            year,
+            master_path=master_dir,
         )
-
-        wroad_folder = year_path / master / f"{prefix}. wroad"
-        wroad_folder.mkdir(parents=True, exist_ok=True)
-
-        output_path = wroad_folder / f"The_Year_{year}.md"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Conservar el bloque del planeador al regenerar el inventario.
         if output_path.exists():
