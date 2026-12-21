@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt6 import QtCore, QtWidgets
 
 from year_planner_inventory import InventoryEntry, scan_year_inventory
+from year_planner_storage import load_year_plan, save_year_plan
 
 
 PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole.value
@@ -20,6 +23,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._entries: dict[str, InventoryEntry] = {}
         self._pending_paths: list[str] = []
         self._scheduled_paths: dict[str, list[str]] = {}
+        self._missing_paths: set[str] = set()
+        self._plan_load_error = ""
+        self._markdown_path = ""
+        self._dirty = False
 
         self.setWindowTitle(f"Planeador anual — {self.year}")
         self.resize(1180, 700)
@@ -178,8 +185,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
         footer = QtWidgets.QHBoxLayout()
         footer.addStretch(1)
+        self.save_button = QtWidgets.QPushButton("Guardar plan")
+        self.save_button.clicked.connect(self.save_plan)
+        footer.addWidget(self.save_button)
         close_button = QtWidgets.QPushButton("Cerrar")
-        close_button.clicked.connect(self.accept)
+        close_button.clicked.connect(self.close)
         footer.addWidget(close_button)
         root.addLayout(footer)
 
@@ -204,19 +214,62 @@ class YearPlannerDialog(QtWidgets.QDialog):
             entry["relative_path"]: entry for entry in inventory["files"]
         }
 
+        try:
+            plan = load_year_plan(self.year, master_path=self.master_path)
+            self._markdown_path = plan["markdown_path"]
+            self._pending_paths = list(plan["pending_paths"])
+            self._scheduled_paths = {
+                day: list(paths)
+                for day, paths in plan["scheduled_paths"].items()
+            }
+            planned_paths = set(self._pending_paths)
+            for paths in self._scheduled_paths.values():
+                planned_paths.update(paths)
+            for relative_path in planned_paths - set(self._entries):
+                parts = relative_path.rsplit("/", 1)
+                filename = parts[-1]
+                source_folder = parts[0] if len(parts) == 2 else ""
+                self._entries[relative_path] = {
+                    "path": str(Path(self.master_path) / relative_path),
+                    "relative_path": relative_path,
+                    "source_folder": source_folder,
+                    "filename": filename,
+                    "extension": Path(filename).suffix.lower(),
+                }
+                self._missing_paths.add(relative_path)
+        except Exception as error:
+            self._plan_load_error = str(error)
+            self.save_button.setEnabled(False)
+            self.status_label.setText(
+                "No se pudo interpretar el plan guardado. La escritura está "
+                f"desactivada para evitar sobrescribirlo.\n{error}"
+            )
+
         self._rebuild_views()
+        if self._plan_load_error:
+            return
+
+        missing_note = (
+            f" Hay {len(self._missing_paths)} referencias guardadas cuyos "
+            "archivos ya no aparecen en el inventario; se conservarán al guardar."
+            if self._missing_paths else ""
+        )
         self.status_label.setText(
-            f"Inventario cargado: {len(self._entries)} archivos. "
-            "Añade los videos al plan, asígnales una fecha y ajusta "
-            "el orden dentro de cada día."
+            f"Inventario cargado: {len(inventory['files'])} archivos. "
+            f"Documento: {self._markdown_path}. "
+            "La programación se carga desde el Markdown y puede modificarse aquí."
+            f"{missing_note}"
         )
 
     def _entry_label(self, relative_path: str) -> str:
         entry = self._entries[relative_path]
-        return (
+        label = (
             f'{entry["filename"]}   '
             f'[{entry["source_folder"] or "master"}]'
         )
+        if relative_path in self._missing_paths:
+            label = f"[Archivo no encontrado] {label}"
+        return label
 
     def add_selected(self) -> None:
         selected_paths = [
@@ -230,6 +283,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             if relative_path in self._entries:
                 self._pending_paths.append(relative_path)
 
+        self._dirty = True
         self._rebuild_views(selected_paths)
 
     def assign_selected_to_date(self) -> None:
@@ -237,9 +291,12 @@ class YearPlannerDialog(QtWidgets.QDialog):
         selected_pending = [
             relative_path
             for relative_path, kind, _day in selected
-            if kind == "pending"
+            if kind == "pending" and relative_path not in self._missing_paths
         ]
-        if not selected_pending or len(selected_pending) != len(selected):
+        if (
+            not selected_pending
+            or len(selected_pending) != len(selected)
+        ):
             return
 
         day = self.date_edit.date().toString("yyyy-MM-dd")
@@ -251,6 +308,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             path for path in self._pending_paths if path not in selected_set
         ]
         self._scheduled_paths.setdefault(day, []).extend(moving)
+        self._dirty = True
         self._rebuild_views(moving)
 
     def unassign_selected(self) -> None:
@@ -258,7 +316,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         scheduled = {
             relative_path
             for relative_path, kind, _day in selected
-            if kind == "scheduled"
+            if kind == "scheduled" and relative_path not in self._missing_paths
         }
         if not scheduled or len(scheduled) != len(selected):
             return
@@ -281,6 +339,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             if kind == "scheduled"
         ]
         self._pending_paths.extend(restored)
+        self._dirty = True
         self._rebuild_views(restored)
 
     def move_selected(self, offset: int) -> None:
@@ -302,6 +361,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             day_paths[target_index],
             day_paths[current_index],
         )
+        self._dirty = True
         self._rebuild_views([relative_path])
 
     def remove_selected_from_plan(self) -> None:
@@ -322,6 +382,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             if not self._scheduled_paths[day]:
                 del self._scheduled_paths[day]
 
+        self._dirty = True
         self._rebuild_views()
 
     def _selected_plan_files(self) -> list[tuple[str, str, str | None]]:
@@ -446,10 +507,12 @@ class YearPlannerDialog(QtWidgets.QDialog):
             self, "plan_tree"
         ) else []
         can_assign = bool(selected) and all(
-            kind == "pending" for _path, kind, _day in selected
+            kind == "pending" and path not in self._missing_paths
+            for path, kind, _day in selected
         )
         can_unassign = bool(selected) and all(
-            kind == "scheduled" for _path, kind, _day in selected
+            kind == "scheduled" and path not in self._missing_paths
+            for path, kind, _day in selected
         )
 
         self.add_button.setEnabled(
@@ -471,6 +534,59 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 self.move_down_button.setEnabled(
                     index < len(day_paths) - 1
                 )
+
+    def save_plan(self) -> bool:
+        """Persist the current plan in the annual wroad Markdown document."""
+        if self._plan_load_error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Planeador anual",
+                "No se guardó el plan porque el documento existente no pudo "
+                "interpretarse. Corrige primero sus marcadores.\n\n"
+                f"{self._plan_load_error}",
+            )
+            return False
+
+        try:
+            markdown_path = save_year_plan(
+                self.year,
+                self._pending_paths,
+                self._scheduled_paths,
+                master_path=self.master_path,
+            )
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(
+                self,
+                "Error al guardar el planeador",
+                str(error),
+            )
+            return False
+
+        self._markdown_path = str(markdown_path)
+        self._dirty = False
+        self.status_label.setText(f"Plan guardado en: {self._markdown_path}")
+        return True
+
+    def closeEvent(self, event) -> None:
+        if not self._dirty:
+            event.accept()
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Cambios sin guardar",
+            "Hay cambios en el planeador que todavía no se han guardado.",
+            QtWidgets.QMessageBox.StandardButton.Save
+            | QtWidgets.QMessageBox.StandardButton.Discard
+            | QtWidgets.QMessageBox.StandardButton.Cancel,
+            QtWidgets.QMessageBox.StandardButton.Save,
+        )
+        if answer == QtWidgets.QMessageBox.StandardButton.Save:
+            event.accept() if self.save_plan() else event.ignore()
+        elif answer == QtWidgets.QMessageBox.StandardButton.Discard:
+            event.accept()
+        else:
+            event.ignore()
 
     @property
     def pending_files(self) -> list[InventoryEntry]:
