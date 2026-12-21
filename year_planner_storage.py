@@ -737,7 +737,7 @@ def reconcile_virtual_file_records(
                 f"{markdown_path}"
             ) from error
     else:
-        markdown = f"# The Year {year_text}\\n"
+        markdown = f"# The Year {year_text}\n"
 
     records = parse_virtual_files_section(markdown, year_text)
     if not records:
