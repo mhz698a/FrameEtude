@@ -165,10 +165,14 @@ def collect_master_video_files(
             if candidate.is_symlink() or not candidate.is_file():
                 continue
 
-            if not is_valid_source_folder(candidate.parent):
+            relative_path = candidate.relative_to(master_path)
+            # phase_gen.pyw filters the immediate child folder under master.
+            # Apply the same rule even when a video is nested more deeply.
+            if relative_path.parts and not is_valid_source_folder(
+                master_path / relative_path.parts[0]
+            ):
                 continue
 
-            relative_path = candidate.relative_to(master_path)
             relative_folder = (
                 ""
                 if relative_path.parent == Path(".")
