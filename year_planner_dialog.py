@@ -8,6 +8,7 @@ from year_planner_inventory import InventoryEntry, scan_year_inventory
 from year_planner_storage import (
     load_year_plan,
     load_virtual_files,
+    reconcile_virtual_file_records,
     save_year_plan,
     virtual_plan_path,
 )
@@ -227,6 +228,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
         }
 
         try:
+            reconciliation = reconcile_virtual_file_records(
+                self.year,
+                inventory["files"],
+                master_path=self.master_path,
+            )
             plan = load_year_plan(self.year, master_path=self.master_path)
             virtual_data = load_virtual_files(
                 self.year,
@@ -298,12 +304,20 @@ class YearPlannerDialog(QtWidgets.QDialog):
             "archivos ya no aparecen en el inventario; se conservarán al guardar."
             if self._missing_paths else ""
         )
+        reconcile_note = ""
+        matched_count = len(reconciliation.get("matched", []))
+        conflict_count = len(reconciliation.get("conflicts", []))
+        if matched_count or conflict_count:
+            reconcile_note = (
+                f" Asociación automática: {matched_count} vinculados, "
+                f"{conflict_count} en conflicto."
+            )
         self.status_label.setText(
             f"Inventario cargado: {len(inventory['files'])} archivos y "
             f"{len(self._virtual_records)} ficticios. "
             f"Documento: {self._markdown_path}. "
             "La programación se carga desde el Markdown y puede modificarse aquí."
-            f"{missing_note}"
+            f"{reconcile_note}{missing_note}"
         )
 
     def _entry_label(self, relative_path: str) -> str:
@@ -331,13 +345,18 @@ class YearPlannerDialog(QtWidgets.QDialog):
         item.setBackground(QtGui.QColor("#765A00"))
         item.setForeground(QtGui.QColor("#FFF1B8"))
         record = self._virtual_records[relative_path]
-        item.setToolTip(
+        conflict_reason = str(record.get("conflict_reason", "")).strip()
+        tooltip = (
             "ARCHIVO FICTICIO\n"
             f"Nombre esperado: {record['filename']}\n"
             f"Carpeta prevista: {record['relative_folder'] or 'master'}\n"
             f"Estado: {record['status']}\n"
-            "Todavía no existe un archivo físico asociado."
         )
+        if conflict_reason:
+            tooltip += f"Motivo del conflicto: {conflict_reason}"
+        else:
+            tooltip += "Todavía no existe un archivo físico asociado."
+        item.setToolTip(tooltip)
 
     def add_selected(self) -> None:
         selected_paths = [
