@@ -285,7 +285,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             f'[{entry["source_folder"] or "master"}]'
         )
         if relative_path in self._missing_paths:
-            label = f"[Archivo no encontrado] {label}"
+            label = f"[Fuera del inventario] {label}"
         return label
 
     def add_selected(self) -> None:
