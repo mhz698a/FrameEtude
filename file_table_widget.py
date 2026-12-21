@@ -16,8 +16,12 @@ from metadata_edit_lib import (
     comment_status_from_path,
 )
 from about_season_dialog import load_seasons_for_year
-from year_planner_inventory import find_master_folder
-from year_planner_storage import load_virtual_files, save_virtual_files
+from year_planner_inventory import find_master_folder, scan_year_inventory
+from year_planner_storage import (
+    load_virtual_files,
+    reconcile_virtual_file_records,
+    save_virtual_files,
+)
 from virtual_file_dialog import VirtualFileDialog
 
 
@@ -497,8 +501,11 @@ class FileTableWidget(QtWidgets.QTableWidget):
             tooltip = (
                 f"ARCHIVO FICTICIO — {status_text}\n"
                 f"Ruta prevista: {expected_path}\n"
-                f"ID: {record_id}"
             )
+            conflict_reason = str(record.get("conflict_reason", "")).strip()
+            if conflict_reason:
+                tooltip += f"Motivo: {conflict_reason}\n"
+            tooltip += f"ID: {record_id}"
             for column in range(self.columnCount()):
                 item = self.item(row_index, column)
                 if item is None:
@@ -652,8 +659,11 @@ class FileTableWidget(QtWidgets.QTableWidget):
         tooltip = (
             f"ARCHIVO FICTICIO — {status_text}\n"
             f"Ruta prevista: {expected_path}\n"
-            f"ID: {record_id}"
         )
+        conflict_reason = str(target.get("conflict_reason", "")).strip()
+        if conflict_reason:
+            tooltip += f"Motivo: {conflict_reason}\n"
+        tooltip += f"ID: {record_id}"
         for current_column in range(self.columnCount()):
             current_item = self.item(row, current_column)
             if current_item is not None:
@@ -1561,6 +1571,75 @@ class FileTableWidget(QtWidgets.QTableWidget):
             ),
         )
 
+    def reconcile_virtual_files_now(self) -> None:
+        """Search the complete annual master for exact virtual-file matches."""
+        try:
+            year, master_path, _relative_folder = self._virtual_file_context()
+            inventory = scan_year_inventory(
+                year,
+                base_root=config.BASE_INTERNAL_ROOT,
+            )
+            report = reconcile_virtual_file_records(
+                year,
+                inventory["files"],
+                master_path=master_path,
+            )
+
+            # Remove only the synthetic rows; physical rows and their selection
+            # remain untouched. Re-add the still-pending/conflicting records.
+            for row in range(self.rowCount() - 1, -1, -1):
+                if self._is_virtual_file_row(row):
+                    self.removeRow(row)
+            self._virtual_file_records.clear()
+            self._append_virtual_file_rows(
+                self._folder_load_generation,
+                self._current_folder,
+            )
+            self._sync_scrollbars()
+            self.row_count_changed.emit(self.rowCount())
+
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Búsqueda de archivos reales",
+                str(error),
+            )
+            return
+
+        matched = report.get("matched", [])
+        conflicts = report.get("conflicts", [])
+        lines = [
+            f"Videos asociados: {len(matched)}",
+            f"Conflictos: {len(conflicts)}",
+        ]
+        for item in matched[:8]:
+            lines.append(
+                f"ASOCIADO: {item.get('filename', '')} → "
+                f"{item.get('matched_path', '')}"
+            )
+        for item in conflicts[:8]:
+            lines.append(
+                f"CONFLICTO: {item.get('filename', '')} — "
+                f"{item.get('reason', '')}"
+            )
+        if not matched and not conflicts:
+            lines.append(
+                "No se encontró un video con nombre exacto para las fichas pendientes."
+            )
+
+        if conflicts:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Búsqueda completada con conflictos",
+                "\n".join(lines),
+            )
+        else:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Búsqueda completada",
+                "\n".join(lines),
+            )
+
     def contextMenuEvent(self, event: QtGui.QContextMenuEvent):
         pos = event.pos()
 
@@ -1628,6 +1707,11 @@ class FileTableWidget(QtWidgets.QTableWidget):
                             "Editar esta celda",
                             self.edit_current_cell,
                         )
+                    menu.addAction(
+                        "Buscar video real por nombre...",
+                        self.reconcile_virtual_files_now,
+                    )
+                    menu.addSeparator()
                     menu.addAction("Copiar celda", self.copy_current_cell)
                     menu.addAction("Copiar fila", self.copy_current_row)
                     menu.addSeparator()
