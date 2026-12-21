@@ -351,6 +351,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         if kind != "scheduled" or not day:
             return
 
+        if relative_path in self._missing_paths:
+            return
         day_paths = self._scheduled_paths.get(day, [])
         current_index = day_paths.index(relative_path)
         target_index = current_index + offset
@@ -381,6 +383,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
             ]
             if not self._scheduled_paths[day]:
                 del self._scheduled_paths[day]
+
+        for relative_path in removing & self._missing_paths:
+            self._missing_paths.discard(relative_path)
+            self._entries.pop(relative_path, None)
 
         self._dirty = True
         self._rebuild_views()
