@@ -14,6 +14,7 @@ from year_selector_bar import YearSelectorBar
 from folder_selector_bar import FolderSelectorBar
 from master_toolbar import MasterToolBar
 import year_creator
+from year_planner_dialog import YearPlannerDialog
 
 class VideoEtude(QtWidgets.QMainWindow):
     def __init__(self):
@@ -57,6 +58,7 @@ class VideoEtude(QtWidgets.QMainWindow):
         )
         self.master_toolbar.add_simplified_action("Get Titles Ep", self.get_episode_titles_temp)
         self.master_toolbar.add_simplified_action("Gen Plan.md", self.phase_gen_exec)
+        self.master_toolbar.add_simplified_action("Planeador", self.open_year_planner)
         self.btn_check = self.master_toolbar.add_simplified_action(
             "Check MD", self.open_lyrics_manager, object_name="CheckMDButton", enabled=False
         )
@@ -340,6 +342,17 @@ class VideoEtude(QtWidgets.QMainWindow):
         year = self.year_selector_bar.current_year()
         px = f"{int(year) - 2003:02d}"
         os.startfile(f"{'E:/_Internal'}/{year}/{px}. identity/{px}. le_etude.overwrite.xlsx")
+
+    def open_year_planner(self):
+        year = self._active_year or self.year_selector_bar.current_year()
+        if not year or year == "(no encontrado)":
+            QtWidgets.QMessageBox.information(
+                self, "Planeador anual", "No hay un año válido seleccionado."
+            )
+            return
+
+        dialog = YearPlannerDialog(year, self)
+        dialog.exec()
 
     def phase_gen_exec(self):
         py_execute = sys.executable
