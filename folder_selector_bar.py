@@ -19,10 +19,13 @@ class FolderSelectorBar(QtWidgets.QListWidget):
                 background-color: #121212;
                 border: 1px solid #2b2b2b;
                 color: #e0e0e0;
+                outline: none;
             }
             QListWidget::item:selected {
                 background-color: #0078d7;
                 color: white;
+                border: none;
+                outline: none;
             }
         """)
 
@@ -56,52 +59,42 @@ class FolderSelectorBar(QtWidgets.QListWidget):
 
     def show_context_menu(self, pos: QtCore.QPoint):
         item = self.itemAt(pos)
-        if item is not None:
-            # Select the item for context-menu actions without navigating.
-            # Left-click remains the only gesture that emits folderSelected.
-            signals_were_blocked = self.blockSignals(True)
-            try:
-                self.setCurrentItem(item)
-            finally:
-                self.blockSignals(signals_were_blocked)
-            self.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
-
         menu = QtWidgets.QMenu(self)
-        
-        # We need at least one folder in the list to have a parent directory to create a new folder in,
-        # or we need to know the base path. 
-        # Usually, this list is populated within a year's "found" path.
-        
+
         create_action = menu.addAction("Crear una nueva carpeta aqui")
-        create_action.triggered.connect(lambda: self._create_folder(item))
-        
+        create_action.triggered.connect(lambda checked=False, it=item: self._create_folder(it))
+
         if item:
             path = item.data(QtCore.Qt.ItemDataRole.UserRole)
-            
+
             rename_action = menu.addAction("Renombrar esta carpeta")
-            rename_action.triggered.connect(lambda: self._rename_folder(item))
-            
+            rename_action.triggered.connect(lambda checked=False, it=item: self._rename_folder(it))
+
             copy_name_action = menu.addAction("Copy folder name")
             copy_name_action.triggered.connect(
-                lambda: QtWidgets.QApplication.clipboard().setText(os.path.basename(path.rstrip("\\/")))
+                lambda checked=False, p=path: QtWidgets.QApplication.clipboard().setText(
+                    os.path.basename(p.rstrip("\\/"))
+                )
             )
 
             copy_path_action = menu.addAction("Copy folder path")
-            copy_path_action.triggered.connect(lambda: QtWidgets.QApplication.clipboard().setText(path))
-            
+            copy_path_action.triggered.connect(
+                lambda checked=False, p=path: QtWidgets.QApplication.clipboard().setText(p)
+            )
+
             delete_action = menu.addAction("Eliminar esta carpeta")
             is_empty = self._is_folder_empty_for_delete(path)
             delete_action.setEnabled(is_empty)
-            delete_action.triggered.connect(lambda: self._delete_folder(item))
-            
+            delete_action.triggered.connect(lambda checked=False, it=item: self._delete_folder(it))
+
             open_action = menu.addAction("Abrir esta carpeta en el explorador")
-            open_action.triggered.connect(lambda: os.startfile(path))
-            
+            open_action.triggered.connect(lambda checked=False, p=path: os.startfile(p))
+
             menu.addSeparator()
-            
+
             refresh_action = menu.addAction("Refresh Master Folders")
-            refresh_action.triggered.connect(lambda: self.folderChanged.emit())
-            
+            refresh_action.triggered.connect(lambda checked=False: self.folderChanged.emit())
+
         menu.exec(self.mapToGlobal(pos))
 
     def _is_folder_empty_for_delete(self, path: str) -> bool:
@@ -168,3 +161,10 @@ class FolderSelectorBar(QtWidgets.QListWidget):
                 self.folderChanged.emit()
             except Exception as e:
                 QtWidgets.QMessageBox.critical(self, "Error", f"No se pudo eliminar la carpeta: {e}")
+    
+    def mousePressEvent(self, event: QtGui.QMouseEvent):
+        if event.button() == QtCore.Qt.MouseButton.RightButton:
+            # Evita que Qt seleccione el elemento y dispare itemSelectionChanged
+            event.accept()
+            return
+        super().mousePressEvent(event)
