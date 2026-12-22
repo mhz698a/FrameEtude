@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import uuid
 from datetime import date
 from pathlib import Path, PurePosixPath
@@ -23,6 +24,8 @@ VIRTUAL_VIDEO_EXTENSIONS = frozenset(
 )
 VIRTUAL_PLAN_PATH_PREFIX = "__frameetude_virtual__"
 VIRTUAL_PLAN_PATH_SUFFIX = ".virtual"
+
+_YEAR_MARKDOWN_LOCK = threading.RLock()
 PENDING_HEADING = "### Pendientes de fecha"
 _TICK = chr(96)
 _CODE_ITEM_RE = re.compile(
@@ -676,7 +679,7 @@ def load_virtual_files(
     }
 
 
-def save_virtual_files(
+def _save_virtual_files_locked(
     year: int | str,
     virtual_files: list[dict[str, object]],
     master_path: str | Path | None = None,
@@ -745,7 +748,63 @@ def save_virtual_files(
     return markdown_path
 
 
-def reconcile_virtual_file_records(
+def save_virtual_files(
+    year: int | str,
+    virtual_files: list[dict[str, object]],
+    master_path: str | Path | None = None,
+    base_root: str | Path | None = None,
+) -> Path:
+    """Serialize virtual-file updates with annual planner document writes."""
+    with _YEAR_MARKDOWN_LOCK:
+        return _save_virtual_files_locked(
+            year,
+            virtual_files,
+            master_path=master_path,
+            base_root=base_root,
+        )
+
+
+def update_virtual_file_application_state(
+    year: int | str,
+    record_id: str,
+    metadata_status: str,
+    applied_fields: list[str],
+    metadata_error: str,
+    master_path: str | Path | None = None,
+    base_root: str | Path | None = None,
+) -> Path:
+    """Atomically update one virtual-file application state in the shared Markdown."""
+    with _YEAR_MARKDOWN_LOCK:
+        stored = load_virtual_files(
+            year,
+            master_path=master_path,
+            base_root=base_root,
+        )
+        records = [dict(item) for item in stored["virtual_files"]]
+        target = next(
+            (
+                item for item in records
+                if str(item.get("id", "")) == str(record_id)
+            ),
+            None,
+        )
+        if target is None:
+            raise ValueError(
+                "La ficha ficticia asociada ya no existe en The_Year."
+            )
+
+        target["metadata_status"] = metadata_status
+        target["metadata_applied_fields"] = list(applied_fields)
+        target["metadata_error"] = metadata_error
+        return save_virtual_files(
+            year,
+            records,
+            master_path=master_path,
+            base_root=base_root,
+        )
+
+
+def _reconcile_virtual_file_records_locked(
     year: int | str,
     inventory_files: list[dict[str, str]],
     master_path: str | Path | None = None,
@@ -1068,6 +1127,22 @@ def reconcile_virtual_file_records(
     }
 
 
+def reconcile_virtual_file_records(
+    year: int | str,
+    inventory_files: list[dict[str, str]],
+    master_path: str | Path | None = None,
+    base_root: str | Path | None = None,
+) -> dict[str, object]:
+    """Serialize matching and reference migration with all The_Year writes."""
+    with _YEAR_MARKDOWN_LOCK:
+        return _reconcile_virtual_file_records_locked(
+            year,
+            inventory_files,
+            master_path=master_path,
+            base_root=base_root,
+        )
+
+
 def load_year_plan(
     year: int | str,
     master_path: str | Path | None = None,
@@ -1101,7 +1176,7 @@ def load_year_plan(
     }
 
 
-def save_year_plan(
+def _save_year_plan_locked(
     year: int | str,
     pending_paths: list[str],
     scheduled_paths: dict[str, list[str]],
@@ -1172,3 +1247,22 @@ def save_year_plan(
                 pass
 
     return markdown_path
+
+
+def save_year_plan(
+    year: int | str,
+    pending_paths: list[str],
+    scheduled_paths: dict[str, list[str]],
+    master_path: str | Path | None = None,
+    base_root: str | Path | None = None,
+) -> Path:
+    """Serialize annual planner updates with virtual-file state persistence."""
+    with _YEAR_MARKDOWN_LOCK:
+        return _save_year_plan_locked(
+            year,
+            pending_paths,
+            scheduled_paths,
+            master_path=master_path,
+            base_root=base_root,
+        )
+
