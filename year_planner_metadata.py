@@ -14,8 +14,8 @@ from metadata_edit_lib import (
     save_mp4_updates,
 )
 from year_planner_storage import (
-    load_virtual_files,
-    save_virtual_files,
+    load_virtual_file_application_state,
+    update_virtual_file_application_state,
     virtual_file_id_from_plan_path,
 )
 
@@ -24,7 +24,6 @@ MP4_METADATA_EXTENSIONS = frozenset({".mp4", ".m4v"})
 PLANNER_OWNERSHIP_KEY = "_planner_after_of_episode"
 PLANNER_OWNERSHIP_VALUE = "1"
 
-_VIRTUAL_FILE_STATE_LOCK = threading.Lock()
 _VIRTUAL_FILE_ACTIVE_IDS_LOCK = threading.Lock()
 _ACTIVE_VIRTUAL_FILE_IDS: set[str] = set()
 
@@ -184,34 +183,15 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
         applied_fields: list[str],
         metadata_error: str,
     ) -> None:
-        # The entire list is stored in one block. Serialize read-modify-write
-        # operations so two records cannot overwrite each other's state.
-        with _VIRTUAL_FILE_STATE_LOCK:
-            stored = load_virtual_files(
-                self.year,
-                master_path=self.master_path,
-            )
-            records = [dict(item) for item in stored["virtual_files"]]
-            target = next(
-                (
-                    item for item in records
-                    if str(item.get("id", "")) == record_id
-                ),
-                None,
-            )
-            if target is None:
-                raise ValueError(
-                    "La ficha ficticia asociada ya no existe en The_Year."
-                )
+        update_virtual_file_application_state(
+            self.year,
+            record_id,
+            metadata_status,
+            applied_fields,
+            metadata_error,
+            master_path=self.master_path,
+        )
 
-            target["metadata_status"] = metadata_status
-            target["metadata_applied_fields"] = list(applied_fields)
-            target["metadata_error"] = metadata_error
-            save_virtual_files(
-                self.year,
-                records,
-                master_path=self.master_path,
-            )
 
     def run(self) -> None:
         report: dict[str, list[dict[str, object]]] = {
