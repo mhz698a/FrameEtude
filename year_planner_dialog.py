@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+from duration_async_lib import DurationFetchJob, DurationFetchThread
 from year_planner_inventory import InventoryEntry, scan_year_inventory
 from year_planner_storage import (
     load_year_plan,
@@ -21,6 +22,93 @@ from year_planner_metadata import (
 PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole.value
 KIND_ROLE = PATH_ROLE + 1
 DATE_ROLE = PATH_ROLE + 2
+
+
+class PlannerDateDialog(QtWidgets.QDialog):
+    """Calendar dialog with explicit month and year selectors."""
+
+    def __init__(
+        self,
+        selected_date: QtCore.QDate,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Seleccionar fecha")
+        self.setModal(True)
+        self.setMinimumWidth(380)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        page_row = QtWidgets.QHBoxLayout()
+        page_row.addWidget(QtWidgets.QLabel("Mes:"))
+
+        self.month_combo = QtWidgets.QComboBox()
+        locale = QtCore.QLocale()
+        for month in range(1, 13):
+            self.month_combo.addItem(
+                locale.monthName(month, QtCore.QLocale.FormatType.LongFormat),
+                month,
+            )
+        page_row.addWidget(self.month_combo, 1)
+
+        page_row.addWidget(QtWidgets.QLabel("Año:"))
+        self.year_spin = QtWidgets.QSpinBox()
+        self.year_spin.setRange(1, 9999)
+        page_row.addWidget(self.year_spin)
+        layout.addLayout(page_row)
+
+        self.calendar = QtWidgets.QCalendarWidget()
+        self.calendar.setGridVisible(True)
+        self.calendar.setSelectedDate(
+            selected_date if selected_date.isValid() else QtCore.QDate.currentDate()
+        )
+        initial = self.calendar.selectedDate()
+        self.calendar.setCurrentPage(initial.year(), initial.month())
+        self.calendar.currentPageChanged.connect(self._sync_page_selectors)
+        self.calendar.activated.connect(lambda _date: self.accept())
+        layout.addWidget(self.calendar)
+
+        self.month_combo.currentIndexChanged.connect(self._update_calendar_page)
+        self.year_spin.valueChanged.connect(self._update_calendar_page)
+        self._sync_page_selectors(
+            self.calendar.yearShown(),
+            self.calendar.monthShown(),
+        )
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        today_button = buttons.addButton(
+            "Hoy",
+            QtWidgets.QDialogButtonBox.ButtonRole.ActionRole,
+        )
+        today_button.clicked.connect(self._select_today)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _sync_page_selectors(self, year: int, month: int) -> None:
+        month_blocked = self.month_combo.blockSignals(True)
+        year_blocked = self.year_spin.blockSignals(True)
+        month_index = self.month_combo.findData(month)
+        if month_index >= 0:
+            self.month_combo.setCurrentIndex(month_index)
+        self.year_spin.setValue(year)
+        self.month_combo.blockSignals(month_blocked)
+        self.year_spin.blockSignals(year_blocked)
+
+    def _update_calendar_page(self, *_args) -> None:
+        month = self.month_combo.currentData()
+        if month is not None:
+            self.calendar.setCurrentPage(
+                self.year_spin.value(),
+                int(month),
+            )
+
+    def _select_today(self) -> None:
+        today = QtCore.QDate.currentDate()
+        self.calendar.setSelectedDate(today)
+        self.calendar.setCurrentPage(today.year(), today.month())
 
 
 class YearPlannerDialog(QtWidgets.QDialog):
@@ -45,6 +133,16 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._plan_load_error = ""
         self._markdown_path = ""
         self._dirty = False
+        numeric_year = int(self.year)
+        today = QtCore.QDate.currentDate()
+        self._selected_date = (
+            today
+            if today.year() == numeric_year
+            else QtCore.QDate(numeric_year, 1, 1)
+        )
+        self._duration_cache: dict[str, str] = {}
+        self._duration_requested: set[str] = set()
+        self._duration_threads: list[DurationFetchThread] = []
 
         self.setWindowTitle(f"Planeador anual — {self.year}")
         self.resize(1180, 700)
@@ -152,19 +250,14 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
         date_row = QtWidgets.QHBoxLayout()
         date_row.addWidget(QtWidgets.QLabel("Asignar al día:"))
-        self.date_edit = QtWidgets.QDateEdit()
-        self.date_edit.setCalendarPopup(True)
-        self.date_edit.setDisplayFormat("dd MMM yyyy")
-        numeric_year = int(self.year)
-        first_day = QtCore.QDate(numeric_year, 1, 1)
-        last_day = QtCore.QDate(numeric_year, 12, 31)
-        self.date_edit.setMinimumDate(first_day)
-        self.date_edit.setMaximumDate(last_day)
-        today = QtCore.QDate.currentDate()
-        self.date_edit.setDate(
-            today if first_day <= today <= last_day else first_day
+        self.selected_date_label = QtWidgets.QLabel(
+            self._selected_date.toString("dd MMM yyyy")
         )
-        date_row.addWidget(self.date_edit)
+        self.selected_date_label.setMinimumWidth(110)
+        date_row.addWidget(self.selected_date_label)
+        self.date_picker_button = QtWidgets.QPushButton("Elegir fecha...")
+        self.date_picker_button.clicked.connect(self._select_assignment_date)
+        date_row.addWidget(self.date_picker_button)
         date_row.addStretch(1)
         plan_column.addLayout(date_row)
 
@@ -285,7 +378,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             for control in (
                 self.available_list,
                 self.plan_tree,
-                self.date_edit,
+                self.date_picker_button,
                 self.add_button,
                 self.assign_button,
                 self.move_up_button,
@@ -519,6 +612,16 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._dirty = True
         self._rebuild_views(selected_paths)
 
+    def _select_assignment_date(self) -> None:
+        dialog = PlannerDateDialog(self._selected_date, self)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        self._selected_date = dialog.calendar.selectedDate()
+        self.selected_date_label.setText(
+            self._selected_date.toString("dd MMM yyyy")
+        )
+
     def assign_selected_to_date(self) -> None:
         selected = self._selected_plan_files()
         selected_pending = [
@@ -532,7 +635,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         ):
             return
 
-        day = self.date_edit.date().toString("yyyy-MM-dd")
+        day = self._selected_date.toString("yyyy-MM-dd")
         selected_set = set(selected_pending)
         moving = [
             path for path in self._pending_paths if path in selected_set
@@ -700,7 +803,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 else day
             )
             day_group = QtWidgets.QTreeWidgetItem(
-                [f"{display_day} ({len(paths)})"]
+                [self._day_group_label(display_day, day, paths)]
             )
             day_group.setData(0, KIND_ROLE, "day_group")
             day_group.setData(0, DATE_ROLE, day)
@@ -733,6 +836,178 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
         self._update_counts()
         self._update_buttons()
+        self._start_scheduled_duration_fetches()
+
+    @staticmethod
+    def _duration_to_seconds(value: str) -> int | None:
+        text = str(value or "").strip()
+        if not text:
+            return None
+
+        parts = text.split(":")
+        if len(parts) not in (2, 3):
+            return None
+
+        try:
+            if len(parts) == 3:
+                hours = int(parts[0])
+                minutes = int(parts[1])
+                seconds = float(parts[2])
+            else:
+                hours = 0
+                minutes = int(parts[0])
+                seconds = float(parts[1])
+        except (TypeError, ValueError):
+            return None
+
+        if (
+            hours < 0
+            or minutes < 0
+            or seconds < 0
+            or (len(parts) == 3 and minutes >= 60)
+            or seconds >= 60
+        ):
+            return None
+        return hours * 3600 + minutes * 60 + int(round(seconds))
+
+    @staticmethod
+    def _format_duration_seconds(total_seconds: int) -> str:
+        hours, remainder = divmod(max(0, int(total_seconds)), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    def _day_group_label(
+        self,
+        display_day: str,
+        day: str,
+        paths: list[str],
+    ) -> str:
+        total_seconds = 0
+        known_count = 0
+        pending_count = 0
+        unavailable_count = 0
+
+        for relative_path in paths:
+            if relative_path not in self._duration_cache:
+                if relative_path in self._duration_requested:
+                    pending_count += 1
+                else:
+                    unavailable_count += 1
+                continue
+
+            seconds = self._duration_to_seconds(
+                self._duration_cache.get(relative_path, "")
+            )
+            if seconds is None:
+                unavailable_count += 1
+                continue
+
+            total_seconds += seconds
+            known_count += 1
+
+        if known_count:
+            duration_label = (
+                f"Duración {self._format_duration_seconds(total_seconds)}"
+            )
+            suffix = []
+            if pending_count:
+                suffix.append(f"{pending_count} calculándose")
+            if unavailable_count:
+                suffix.append(f"{unavailable_count} sin duración")
+            if suffix:
+                duration_label += f" · {', '.join(suffix)}"
+        elif pending_count:
+            duration_label = f"Duración calculándose ({pending_count})"
+            if unavailable_count:
+                duration_label += f" · {unavailable_count} sin duración"
+        else:
+            duration_label = "Duración no disponible"
+
+        return f"{display_day} ({len(paths)}) · {duration_label}"
+
+    def _start_scheduled_duration_fetches(self) -> None:
+        jobs: list[DurationFetchJob] = []
+        path_to_relative: dict[str, str] = {}
+
+        for paths in self._scheduled_paths.values():
+            for relative_path in paths:
+                if relative_path in self._virtual_plan_paths:
+                    record = self._virtual_records.get(relative_path, {})
+                    metadata = record.get("metadata", {})
+                    estimate = (
+                        str(metadata.get("duration", "") or "").strip()
+                        if isinstance(metadata, dict)
+                        else ""
+                    )
+                    self._duration_cache[relative_path] = estimate
+                    self._duration_requested.add(relative_path)
+                    continue
+
+                if (
+                    relative_path in self._duration_cache
+                    or relative_path in self._duration_requested
+                ):
+                    continue
+
+                entry = self._entries.get(relative_path, {})
+                candidate = str(entry.get("path", "") or "")
+                if not candidate:
+                    candidate = str(Path(self.master_path) / relative_path)
+                physical_path = Path(candidate)
+                self._duration_requested.add(relative_path)
+
+                if not physical_path.is_file():
+                    self._duration_cache[relative_path] = ""
+                    continue
+
+                path_text = str(physical_path)
+                path_to_relative[path_text] = relative_path
+                jobs.append(DurationFetchJob(path=path_text))
+
+        self._refresh_scheduled_group_labels()
+        if not jobs:
+            return
+
+        worker = DurationFetchThread(jobs, self)
+        worker.duration_ready.connect(
+            lambda path, value, mapping=path_to_relative:
+                self._on_duration_ready(mapping.get(path, ""), value)
+        )
+        worker.finished.connect(
+            lambda current=worker: self._duration_threads.remove(current)
+            if current in self._duration_threads
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._duration_threads.append(worker)
+        worker.start()
+
+    @QtCore.pyqtSlot(str, str)
+    def _on_duration_ready(
+        self,
+        relative_path: str,
+        duration_text: str,
+    ) -> None:
+        if not relative_path:
+            return
+        self._duration_cache[relative_path] = str(duration_text or "").strip()
+        self._refresh_scheduled_group_labels()
+
+    def _refresh_scheduled_group_labels(self) -> None:
+        for index in range(self.plan_tree.topLevelItemCount()):
+            group = self.plan_tree.topLevelItem(index)
+            if str(group.data(0, KIND_ROLE) or "") != "day_group":
+                continue
+
+            day = str(group.data(0, DATE_ROLE) or "")
+            paths = self._scheduled_paths.get(day, [])
+            date_value = QtCore.QDate.fromString(day, "yyyy-MM-dd")
+            display_day = (
+                date_value.toString("dddd, d MMM yyyy")
+                if date_value.isValid()
+                else day
+            )
+            group.setText(0, self._day_group_label(display_day, day, paths))
 
     def _update_counts(self) -> None:
         self.available_count.setText(str(self.available_list.count()))
@@ -985,6 +1260,14 @@ class YearPlannerDialog(QtWidgets.QDialog):
         return True
 
     def closeEvent(self, event) -> None:
+        duration_threads = tuple(self._duration_threads)
+        for duration_thread in duration_threads:
+            if duration_thread.isRunning():
+                duration_thread.requestInterruption()
+        for duration_thread in duration_threads:
+            if duration_thread.isRunning():
+                duration_thread.wait()
+
         virtual_metadata_thread = self._virtual_metadata_apply_thread
         if virtual_metadata_thread is not None and virtual_metadata_thread.isRunning():
             virtual_metadata_thread.requestInterruption()
