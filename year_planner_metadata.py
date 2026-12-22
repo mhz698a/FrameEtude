@@ -6,8 +6,17 @@ from pathlib import Path, PurePosixPath
 
 from PyQt6 import QtCore
 
-from metadata_edit_lib import comment_status_from_path, save_mp4_updates
-from year_planner_storage import virtual_file_id_from_plan_path
+from metadata_edit_lib import (
+    COLUMN_TO_ATOM,
+    COMMENT_KEYS,
+    comment_status_from_path,
+    save_mp4_updates,
+)
+from year_planner_storage import (
+    load_virtual_files,
+    save_virtual_files,
+    virtual_file_id_from_plan_path,
+)
 
 
 MP4_METADATA_EXTENSIONS = frozenset({".mp4", ".m4v"})
@@ -125,6 +134,280 @@ def _collect_mp4_files(
                 continue
             files[relative_path] = candidate
     return files
+
+
+class VirtualFileMetadataApplyThread(QtCore.QThread):
+    """
+    Apply only populated fields from associated virtual-file records.
+
+    Already-applied fields are tracked individually. This allows comment fields
+    blocked by foreign ©cmt content to be retried later without reapplying the
+    ordinary MP4 tags that were already written successfully.
+    """
+
+    progress = QtCore.pyqtSignal(int, int, str)
+    completed = QtCore.pyqtSignal(object)
+
+    def __init__(
+        self,
+        year: str,
+        master_path: str,
+        records: list[dict[str, object]],
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.year = str(year)
+        self.master_path = str(master_path)
+        self.records = [dict(record) for record in records]
+
+    def _persist_state(
+        self,
+        record_id: str,
+        metadata_status: str,
+        applied_fields: list[str],
+        metadata_error: str,
+    ) -> None:
+        stored = load_virtual_files(
+            self.year,
+            master_path=self.master_path,
+        )
+        records = [dict(item) for item in stored["virtual_files"]]
+        target = next(
+            (
+                item for item in records
+                if str(item.get("id", "")) == record_id
+            ),
+            None,
+        )
+        if target is None:
+            raise ValueError(
+                "La ficha ficticia asociada ya no existe en The_Year."
+            )
+
+        target["metadata_status"] = metadata_status
+        target["metadata_applied_fields"] = list(applied_fields)
+        target["metadata_error"] = metadata_error
+        save_virtual_files(
+            self.year,
+            records,
+            master_path=self.master_path,
+        )
+
+    def run(self) -> None:
+        report: dict[str, list[dict[str, object]]] = {
+            "applied": [],
+            "partial": [],
+            "blocked": [],
+            "unsupported": [],
+            "failed": [],
+            "skipped": [],
+        }
+        total = max(1, len(self.records))
+
+        try:
+            master = Path(self.master_path).expanduser().resolve()
+            if not master.is_dir():
+                raise FileNotFoundError(
+                    f"No existe la carpeta master: {master}"
+                )
+        except Exception as error:
+            report["failed"].append(
+                {"id": "", "filename": "", "reason": str(error)}
+            )
+            self.completed.emit(report)
+            return
+
+        comment_field_keys = set(COMMENT_KEYS) - {
+            "_planner_after_of_episode"
+        }
+        supported_field_keys = set(COLUMN_TO_ATOM) | comment_field_keys
+
+        for index, record in enumerate(self.records, start=1):
+            if self.isInterruptionRequested():
+                break
+
+            record_id = str(record.get("id", ""))
+            filename = str(record.get("filename", ""))
+            self.progress.emit(index - 1, total, filename)
+
+            metadata = record.get("metadata", {})
+            if not isinstance(metadata, dict):
+                report["failed"].append(
+                    {
+                        "id": record_id,
+                        "filename": filename,
+                        "reason": "La ficha contiene metadatos con formato inválido.",
+                    }
+                )
+                continue
+
+            if str(record.get("status", "")) != "matched":
+                report["skipped"].append(
+                    {
+                        "id": record_id,
+                        "filename": filename,
+                        "reason": "La ficha todavía no está asociada a un video real.",
+                    }
+                )
+                continue
+
+            current_status = str(record.get("metadata_status", "pending"))
+            if current_status in {"applied", "unsupported"}:
+                report["skipped"].append(
+                    {
+                        "id": record_id,
+                        "filename": filename,
+                        "reason": f"Estado: {current_status}.",
+                    }
+                )
+                continue
+
+            applied_fields = [
+                str(key)
+                for key in record.get("metadata_applied_fields", [])
+            ]
+            applied_set = set(applied_fields)
+
+            unsupported_fields = sorted(
+                key for key in metadata
+                if key not in supported_field_keys
+                and str(metadata.get(key, "")).strip()
+                and key not in applied_set
+            )
+            if unsupported_fields:
+                reason = (
+                    "Campos sin soporte para escritura MP4: "
+                    + ", ".join(unsupported_fields)
+                )
+                try:
+                    self._persist_state(
+                        record_id,
+                        "unsupported",
+                        applied_fields,
+                        reason,
+                    )
+                except Exception as persist_error:
+                    reason += f" No se pudo guardar el estado: {persist_error}"
+                    report["failed"].append(
+                        {"id": record_id, "filename": filename, "reason": reason}
+                    )
+                else:
+                    report["unsupported"].append(
+                        {"id": record_id, "filename": filename, "reason": reason}
+                    )
+                continue
+
+            try:
+                relative_path = str(record.get("matched_path", ""))
+                path = _resolve_master_file(master, relative_path)
+                if not path.is_file():
+                    raise FileNotFoundError(
+                        f"No existe el video asociado: {relative_path}"
+                    )
+                if path.suffix.lower() not in MP4_METADATA_EXTENSIONS:
+                    reason = (
+                        f"El formato {path.suffix.lower() or '(sin extensión)'} "
+                        "no admite esta escritura de metadatos; solo MP4/M4V."
+                    )
+                    self._persist_state(
+                        record_id,
+                        "unsupported",
+                        applied_fields,
+                        reason,
+                    )
+                    report["unsupported"].append(
+                        {
+                            "id": record_id,
+                            "filename": filename,
+                            "path": relative_path,
+                            "reason": reason,
+                        }
+                    )
+                    continue
+
+                remaining = {
+                    str(key): str(value).strip()
+                    for key, value in metadata.items()
+                    if str(value).strip() and str(key) not in applied_set
+                }
+                normal_updates = {
+                    key: value for key, value in remaining.items()
+                    if key in COLUMN_TO_ATOM
+                }
+                comment_updates = {
+                    key: value for key, value in remaining.items()
+                    if key in comment_field_keys
+                }
+
+                blocked_comment_fields: list[str] = []
+                if comment_updates:
+                    comment_status, _raw_comment = comment_status_from_path(
+                        str(path)
+                    )
+                    if comment_status == "foreign":
+                        blocked_comment_fields = sorted(comment_updates)
+                        comment_updates = {}
+
+                updates = {**normal_updates, **comment_updates}
+                if updates:
+                    save_mp4_updates(str(path), updates)
+                    applied_fields = list(
+                        dict.fromkeys(applied_fields + sorted(updates))
+                    )
+
+                if blocked_comment_fields:
+                    reason = (
+                        "Se conservaron los comentarios ajenos a FrameEtude. "
+                        "Campos de comentarios pendientes: "
+                        + ", ".join(blocked_comment_fields)
+                    )
+                    next_status = "partial" if applied_fields else "blocked"
+                    report_key = next_status
+                else:
+                    reason = ""
+                    next_status = "applied"
+                    report_key = "applied"
+
+                self._persist_state(
+                    record_id,
+                    next_status,
+                    applied_fields,
+                    reason,
+                )
+                report[report_key].append(
+                    {
+                        "id": record_id,
+                        "filename": filename,
+                        "path": str(path),
+                        "fields": sorted(updates),
+                        "blocked_fields": blocked_comment_fields,
+                        "reason": reason,
+                    }
+                )
+            except Exception as error:
+                reason = str(error)
+                try:
+                    self._persist_state(
+                        record_id,
+                        "failed",
+                        applied_fields,
+                        reason,
+                    )
+                except Exception as persist_error:
+                    reason += (
+                        f" Además, no se pudo guardar el estado: {persist_error}"
+                    )
+                report["failed"].append(
+                    {
+                        "id": record_id,
+                        "filename": filename,
+                        "path": str(record.get("matched_path", "")),
+                        "reason": reason,
+                    }
+                )
+
+        self.progress.emit(total, total, "")
+        self.completed.emit(report)
 
 
 class YearPlannerMetadataSyncThread(QtCore.QThread):
