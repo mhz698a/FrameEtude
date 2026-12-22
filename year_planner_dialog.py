@@ -1633,6 +1633,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         progress.setMinimumDuration(0)
         progress.setAutoClose(False)
         progress.setAutoReset(False)
+        self._configure_planner_progress_dialog(progress)
 
         loop = QtCore.QEventLoop(self)
         self._metadata_sync_progress_dialog = progress
