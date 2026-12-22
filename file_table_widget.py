@@ -1,6 +1,7 @@
 import os, datetime, re
 import functools
 from ctypes import wintypes, windll
+from pathlib import Path
 from typing import Any
 from PyQt6 import QtCore, QtGui, QtWidgets
 import config
@@ -15,6 +16,19 @@ from metadata_edit_lib import (
     comment_status_from_path,
 )
 from about_season_dialog import load_seasons_for_year
+from year_planner_inventory import find_master_folder, scan_year_inventory
+from year_planner_storage import (
+    load_virtual_files,
+    reconcile_virtual_file_records,
+    save_virtual_files,
+)
+from virtual_file_dialog import VirtualFileDialog
+from year_planner_metadata import VirtualFileMetadataApplyThread
+
+
+VIRTUAL_FILE_ROLE = QtCore.Qt.ItemDataRole.UserRole.value + 1
+VIRTUAL_FILE_BACKGROUND = QtGui.QColor("#765A00")
+VIRTUAL_FILE_FOREGROUND = QtGui.QColor("#FFF1B8")
 
 try:
     from mutagen.mp4 import MP4
@@ -107,6 +121,9 @@ class FileTableWidget(QtWidgets.QTableWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._folder_cache: dict[str, list[dict[str, Any]]] = {}
+        self._virtual_file_records: dict[str, dict[str, Any]] = {}
+        self._virtual_file_load_error = ""
+        self._virtual_metadata_apply_thread: VirtualFileMetadataApplyThread | None = None
         self._duration_cache: dict[str, str] = {}
         self._audio_cache: dict[str, str] = {}
         self._audio_threads: list[AudioFetchThread] = []
@@ -131,6 +148,14 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self.horizontalHeader().setVisible(True)
 
         self.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._edit_cell_shortcut = QtGui.QShortcut(
+            QtGui.QKeySequence(QtCore.Qt.Key.Key_F2),
+            self,
+        )
+        self._edit_cell_shortcut.setContext(
+            QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+        self._edit_cell_shortcut.activated.connect(self.edit_current_cell)
         self.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectItems)
         self.setAlternatingRowColors(True)
@@ -244,8 +269,12 @@ class FileTableWidget(QtWidgets.QTableWidget):
         return row
 
     def invalidate_folder(self, folder_path: str):
-        self._folder_cache.pop(folder_path, None)
         folder_key = os.path.normcase(os.path.abspath(folder_path))
+        for cached_folder in tuple(self._folder_cache):
+            cached_key = os.path.normcase(os.path.abspath(cached_folder))
+            if cached_key == folder_key:
+                self._folder_cache.pop(cached_folder, None)
+
         for cached_path in tuple(self._audio_cache):
             cached_folder = os.path.normcase(
                 os.path.abspath(os.path.dirname(cached_path))
@@ -279,6 +308,8 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self.clearSelection()
         self.setCurrentCell(-1, -1)
         self.setRowCount(0)
+        self._virtual_file_records.clear()
+        self._virtual_file_load_error = ""
         self.row_count_changed.emit(0)
         self._sync_scrollbars()
 
@@ -409,11 +440,267 @@ class FileTableWidget(QtWidgets.QTableWidget):
             self._folder_cache[folder_path] = rows
 
         self._save_header_state()
-        self._sync_scrollbars()
-        self.row_count_changed.emit(len(rows))
         self._start_duration_fetch(rows)
         if self._audio_enabled:
             self._start_audio_fetch(rows)
+
+        self._append_virtual_file_rows(generation, folder_path)
+        self._sync_scrollbars()
+        self.row_count_changed.emit(self.rowCount())
+
+    def _virtual_file_folder_key(
+        self,
+        relative_folder: str,
+    ) -> str:
+        normalized = str(relative_folder or "").replace("\\", "/").strip("/")
+        if normalized == ".":
+            normalized = ""
+        return os.path.normcase(normalized).casefold()
+
+    def _append_virtual_file_record(
+        self,
+        record: dict[str, Any],
+        master_path: Path,
+        current_relative_folder: str,
+    ) -> None:
+        if record.get("status") not in {"pending", "conflict"}:
+            return
+
+        if self._virtual_file_folder_key(
+            record.get("relative_folder", "")
+        ) != self._virtual_file_folder_key(current_relative_folder):
+            return
+
+        record_id = str(record.get("id", "")).strip()
+        if not record_id or record_id in self._virtual_file_records:
+            return
+
+        row_data = self._empty_row()
+        row_data["filename"] = str(record.get("filename", ""))
+        metadata = record.get("metadata", {})
+        if isinstance(metadata, dict):
+            for key, value in metadata.items():
+                if key in {column_key for _label, column_key in self.COLUMNS}:
+                    row_data[key] = str(value or "")
+
+        row_index = self._append_row_data(
+            row_data,
+            virtual_file_id=record_id,
+        )
+        self._virtual_file_records[record_id] = dict(record)
+
+        filename_item = self.item(row_index, self._filename_column())
+        if filename_item is not None:
+            expected_path = (
+                master_path / str(record.get("relative_folder", ""))
+                / str(record.get("filename", ""))
+            )
+            status_text = (
+                "Conflicto de asociación"
+                if record.get("status") == "conflict"
+                else "Pendiente de recibir"
+            )
+            tooltip = (
+                f"ARCHIVO FICTICIO — {status_text}\n"
+                f"Ruta prevista: {expected_path}\n"
+            )
+            conflict_reason = str(record.get("conflict_reason", "")).strip()
+            if conflict_reason:
+                tooltip += f"Motivo: {conflict_reason}\n"
+            tooltip += f"ID: {record_id}"
+            for column in range(self.columnCount()):
+                item = self.item(row_index, column)
+                if item is None:
+                    continue
+                item.setBackground(VIRTUAL_FILE_BACKGROUND)
+                item.setForeground(VIRTUAL_FILE_FOREGROUND)
+                item.setToolTip(tooltip)
+
+    def _append_virtual_file_rows(
+        self,
+        generation: int,
+        folder_path: str,
+    ) -> None:
+        if (
+            generation != self._folder_load_generation
+            or folder_path != self._current_folder
+        ):
+            return
+
+        year = self._selected_year_full()
+        if not year:
+            return
+
+        try:
+            master_path = find_master_folder(
+                year,
+                base_root=config.BASE_INTERNAL_ROOT,
+            ).expanduser().resolve()
+            current_path = Path(folder_path).expanduser().resolve()
+            current_relative_folder = current_path.relative_to(
+                master_path
+            ).as_posix()
+            if current_relative_folder == ".":
+                current_relative_folder = ""
+
+            stored = load_virtual_files(
+                year,
+                master_path=master_path,
+            )
+            records = stored.get("virtual_files", [])
+            self._virtual_file_load_error = ""
+
+            for record in records:
+                self._append_virtual_file_record(
+                    dict(record),
+                    master_path,
+                    current_relative_folder,
+                )
+        except Exception as error:
+            self._virtual_file_load_error = str(error)
+
+    def _virtual_file_id_for_row(self, row: int) -> str:
+        filename_item = self.item(row, self._filename_column())
+        if filename_item is None:
+            return ""
+        value = filename_item.data(VIRTUAL_FILE_ROLE)
+        return str(value or "").strip()
+
+    def _is_virtual_file_row(self, row: int) -> bool:
+        return bool(self._virtual_file_id_for_row(row))
+
+    def _save_virtual_file_cell(
+        self,
+        row: int,
+        column: int,
+        value: str,
+    ) -> bool:
+        record_id = self._virtual_file_id_for_row(row)
+        record = self._virtual_file_records.get(record_id)
+        if not record or column < 0 or column >= self.columnCount():
+            return False
+
+        key = self.COLUMNS[column][1]
+        if key == "audio":
+            return False
+
+        try:
+            year = self._selected_year_full()
+            if not year:
+                raise ValueError("No hay un año válido seleccionado.")
+
+            _year, master_path, _folder = self._virtual_file_context()
+            stored = load_virtual_files(year, master_path=master_path)
+            records = [dict(item) for item in stored["virtual_files"]]
+            target = next(
+                (item for item in records if item.get("id") == record_id),
+                None,
+            )
+            if target is None:
+                raise ValueError(
+                    "El archivo ficticio ya no existe en el documento anual."
+                )
+
+            if key == "filename":
+                new_filename = str(value).strip()
+                if any(
+                    item.get("id") != record_id
+                    and str(item.get("filename", "")).casefold()
+                    == new_filename.casefold()
+                    for item in records
+                ):
+                    raise ValueError(
+                        "Ya existe otro archivo ficticio con ese nombre en el año."
+                    )
+
+                expected_folder = (
+                    master_path / str(target.get("relative_folder", ""))
+                ).resolve()
+                expected_folder.relative_to(master_path)
+                if (expected_folder / new_filename).exists():
+                    raise FileExistsError(
+                        "Ya existe un archivo real con el nombre indicado."
+                    )
+                target["filename"] = new_filename
+            else:
+                metadata = dict(target.get("metadata", {}))
+                normalized_value = str(value).strip()
+                if normalized_value:
+                    metadata[key] = normalized_value
+                else:
+                    metadata.pop(key, None)
+                target["metadata"] = metadata
+
+            save_virtual_files(
+                year,
+                records,
+                master_path=master_path,
+            )
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "No se pudo actualizar el archivo ficticio",
+                str(error),
+            )
+            return False
+
+        self._virtual_file_records[record_id] = dict(target)
+        item = self.item(row, column)
+        if item is not None:
+            item.setText(
+                str(target.get("filename", ""))
+                if key == "filename"
+                else str(target.get("metadata", {}).get(key, ""))
+            )
+
+        expected_path = (
+            master_path / str(target.get("relative_folder", ""))
+            / str(target.get("filename", ""))
+        )
+        status_text = (
+            "Conflicto de asociación"
+            if target.get("status") == "conflict"
+            else "Pendiente de recibir"
+        )
+        tooltip = (
+            f"ARCHIVO FICTICIO — {status_text}\n"
+            f"Ruta prevista: {expected_path}\n"
+        )
+        conflict_reason = str(target.get("conflict_reason", "")).strip()
+        if conflict_reason:
+            tooltip += f"Motivo: {conflict_reason}\n"
+        tooltip += f"ID: {record_id}"
+        for current_column in range(self.columnCount()):
+            current_item = self.item(row, current_column)
+            if current_item is not None:
+                current_item.setToolTip(tooltip)
+        return True
+
+    def _edit_virtual_file_cell(
+        self,
+        row: int,
+        column: int,
+        item: QtWidgets.QTableWidgetItem,
+    ) -> None:
+        if column < 0 or column >= self.columnCount():
+            return
+
+        key = self.COLUMNS[column][1]
+        if key == "audio":
+            return
+
+        header_item = self.horizontalHeaderItem(column)
+        label = header_item.text() if header_item else "Valor"
+        value, accepted = QtWidgets.QInputDialog.getText(
+            self,
+            "Editar archivo ficticio",
+            label,
+            text=item.text(),
+        )
+        if not accepted:
+            return
+
+        self._save_virtual_file_cell(row, column, value)
 
     def stop_folder_loading(self) -> None:
         """Cancel folder and cached-row loading before the table is destroyed."""
@@ -426,6 +713,13 @@ class FileTableWidget(QtWidgets.QTableWidget):
             thread.wait()
 
         self._active_folder_scan = None
+
+        virtual_metadata_thread = self._virtual_metadata_apply_thread
+        if virtual_metadata_thread is not None and virtual_metadata_thread.isRunning():
+            virtual_metadata_thread.requestInterruption()
+            virtual_metadata_thread.wait()
+        self._virtual_metadata_apply_thread = None
+
         audio_threads = tuple(self._audio_threads)
         for audio_thread in audio_threads:
             if audio_thread.isRunning():
@@ -434,7 +728,12 @@ class FileTableWidget(QtWidgets.QTableWidget):
             if audio_thread.isRunning():
                 audio_thread.wait()
 
-    def _append_row_data(self, row_data: dict[str, Any]) -> None:
+    def _append_row_data(
+        self,
+        row_data: dict[str, Any],
+        *,
+        virtual_file_id: str = "",
+    ) -> int:
         path = self._safe_text(row_data.get("full_path", ""))
         if self._audio_enabled and path in self._audio_cache:
             row_data["audio"] = self._audio_cache[path]
@@ -449,7 +748,17 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 QtCore.Qt.ItemDataRole.UserRole,
                 row_data.get("full_path", "") if key == "filename" else row_data.get(key, ""),
             )
+            if virtual_file_id:
+                item.setData(VIRTUAL_FILE_ROLE, virtual_file_id)
             self.setItem(row_index, column, item)
+
+        if virtual_file_id:
+            for column in range(self.columnCount()):
+                item = self.item(row_index, column)
+                if item is not None:
+                    item.setBackground(VIRTUAL_FILE_BACKGROUND)
+                    item.setForeground(VIRTUAL_FILE_FOREGROUND)
+        return row_index
 
     def _sync_scrollbars(self):
         self.setVerticalScrollBarPolicy(
@@ -568,41 +877,39 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._save_row_updates(row, {track_col: ""})
 
     def _assign_remaining_track_numbers(self, total_override: int | None = None) -> None:
-        total = total_override if total_override is not None and total_override > 0 else self.rowCount()
+        row_total = self.rowCount()
         track_col = self._track_column_index()
-        if track_col < 0 or total <= 0:
+        if track_col < 0 or row_total <= 0:
             return
 
-        used = self._used_track_numbers()
-        available = [n for n in range(1, total + 1) if n not in used]
-
-        jobs: list[MetadataSaveJob] = []
-        for row in range(self.rowCount()):
-            if not available:
-                break
-
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
-            if self._track_number_from_row(row) is not None:
-                continue
-
-            number = available.pop(0)
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={"track": f"{number:02d}/{total:02d}"},
-                    replace_foreign_comments=False,
-                )
+        total = (
+            total_override
+            if total_override is not None and total_override > 0
+            else row_total
+        )
+        if total < row_total:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Numeración de pistas",
+                (
+                    f"El total indicado ({total}) no puede ser menor que "
+                    f"la cantidad de filas ({row_total})."
+                ),
             )
+            return
 
-        if jobs and self._confirm_bulk_operation(
-            "Asignar números de pista",
-            "Se asignarán los números de pista pendientes.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+        updates_by_row = {
+            row: {track_col: f"{row + 1:02d}/{total:02d}"}
+            for row in range(row_total)
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
+            "Numerar toda la columna Track",
+            (
+                "Se asignará la numeración según el orden actual de la tabla. "
+                "Los números distintos se reemplazarán y los que ya coincidan se omitirán."
+            ),
+        )
 
     def _assign_remaining_track_numbers_custom_total(self) -> None:
         current_total = self.rowCount() if self.rowCount() > 0 else 1
@@ -611,7 +918,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
             "Diferent Total Tracks",
             "Total Tracks:",
             current_total,
-            1,
+            max(1, self.rowCount()),
             99999,
             1,
         )
@@ -706,13 +1013,16 @@ class FileTableWidget(QtWidgets.QTableWidget):
                     lambda _checked=False, n=number, r=row: self._set_track_number(r, n)
                 )
 
-        track_menu.addAction("Asignar el resto", self._assign_remaining_track_numbers)
+        track_menu.addAction(
+            "Aplicar numeración a toda la columna",
+            self._assign_remaining_track_numbers,
+        )
         track_menu.addAction(
             "Revocar numero de pista",
             lambda _checked=False, r=row: self._revoke_track_number(r),
         )
         track_menu.addAction(
-            "Asignar el resto pero con total diferente",
+            "Aplicar numeración a toda la columna con total diferente",
             lambda _checked=False: self._assign_remaining_track_numbers_custom_total(),
         )
 
@@ -893,6 +1203,20 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 item.setText(str(updates_by_key[key]))
 
     def _save_row_updates(self, row: int, updates_by_column: dict[int, str]) -> bool:
+        if self._is_virtual_file_row(row):
+            saved = False
+            for column, value in updates_by_column.items():
+                if 0 <= column < self.columnCount():
+                    key = self.COLUMNS[column][1]
+                    if key in ("audio", "duration"):
+                        continue
+                    saved = self._save_virtual_file_cell(
+                        row,
+                        column,
+                        str(value),
+                    ) or saved
+            return saved
+
         path = self._path_for_row(row)
         if not path or not os.path.exists(path):
             return False
@@ -989,7 +1313,12 @@ class FileTableWidget(QtWidgets.QTableWidget):
             return
 
         key = self.COLUMNS[column][1]
-        if key in ("audio", "duration"):
+        is_virtual = self._is_virtual_file_row(row)
+        if key == "audio" or (key == "duration" and not is_virtual):
+            return
+
+        if is_virtual:
+            self._edit_virtual_file_cell(row, column, item)
             return
 
         path = self._path_for_row(row)
@@ -1020,7 +1349,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
     def paste_from_current_cell(self):
         row = self.currentRow()
         column = self.currentColumn()
-        if row < 0 or column < 0:
+        if row < 0 or column < 0 or self._is_virtual_file_row(row):
             return
         self._paste_from_start(row, column)
 
@@ -1150,6 +1479,390 @@ class FileTableWidget(QtWidgets.QTableWidget):
         for column in range(self.columnCount()):
             self.resizeColumnToContents(column)
 
+    def _virtual_file_context(self) -> tuple[str, Path, str]:
+        """Resolve the active year, master directory and expected file folder."""
+        year = self._selected_year_full()
+        if not year:
+            raise ValueError("No hay un año válido seleccionado.")
+
+        master_path = find_master_folder(
+            year,
+            base_root=config.BASE_INTERNAL_ROOT,
+        ).expanduser().resolve()
+        current_folder = Path(self._current_folder).expanduser().resolve()
+
+        if not current_folder.is_dir():
+            raise FileNotFoundError(
+                "La carpeta mostrada en la tabla ya no existe."
+            )
+
+        try:
+            relative_folder = current_folder.relative_to(master_path).as_posix()
+        except ValueError as error:
+            raise ValueError(
+                "La carpeta mostrada en la tabla no pertenece al master "
+                "del año activo."
+            ) from error
+
+        if relative_folder == ".":
+            relative_folder = ""
+
+        return year, master_path, relative_folder
+
+    def _last_video_filename_base(
+        self,
+        folder_path: str,
+        relative_folder: str = "",
+        virtual_records: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Return the last real or virtual video name using the table's natural sort."""
+        allowed_extensions = {
+            ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".flv"
+        }
+        filenames: list[str] = []
+        try:
+            with os.scandir(folder_path) as scan:
+                filenames.extend(
+                    entry.name
+                    for entry in scan
+                    if entry.is_file()
+                    and os.path.splitext(entry.name)[1].lower()
+                    in allowed_extensions
+                )
+        except OSError:
+            pass
+
+        current_relative = str(relative_folder or "").replace("\\", "/").strip("/")
+        for record in virtual_records or []:
+            record_relative = (
+                str(record.get("relative_folder", "") or "")
+                .replace("\\", "/")
+                .strip("/")
+            )
+            if record_relative.casefold() != current_relative.casefold():
+                continue
+
+            filename = str(record.get("filename", "") or "").strip()
+            if os.path.splitext(filename)[1].lower() in allowed_extensions:
+                filenames.append(filename)
+
+        if not filenames:
+            return ""
+
+        sort_key = windows_sort_key()
+        filenames.sort(key=sort_key)
+        return Path(filenames[-1]).stem
+
+    def create_virtual_file(self) -> None:
+        """Create a pending virtual file from the current table folder."""
+        try:
+            year, master_path, relative_folder = self._virtual_file_context()
+            virtual_records = list(
+                load_virtual_files(
+                    year,
+                    master_path=master_path,
+                )["virtual_files"]
+            )
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Crear archivo ficticio",
+                str(error),
+            )
+            return
+
+        dialog = VirtualFileDialog(
+            year,
+            relative_folder=relative_folder,
+            last_filename_base=self._last_video_filename_base(
+                self._current_folder,
+                relative_folder,
+                virtual_records,
+            ),
+            parent=self,
+        )
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        record = dialog.virtual_file_record()
+
+        try:
+            destination_folder = (
+                master_path / record["relative_folder"]
+            ).resolve()
+            try:
+                destination_folder.relative_to(master_path)
+            except ValueError as error:
+                raise ValueError(
+                    "La carpeta prevista sale del directorio master."
+                ) from error
+
+            destination_path = destination_folder / record["filename"]
+            if destination_path.exists():
+                raise FileExistsError(
+                    "Ya existe un archivo real con ese nombre en la carpeta prevista."
+                )
+
+            stored = load_virtual_files(
+                year,
+                master_path=master_path,
+            )
+            records = list(stored["virtual_files"])
+            filename_key = record["filename"].casefold()
+            duplicate = next(
+                (
+                    existing
+                    for existing in records
+                    if existing["filename"].casefold() == filename_key
+                ),
+                None,
+            )
+            if duplicate is not None:
+                raise ValueError(
+                    "Ya existe un archivo ficticio con ese nombre en el año "
+                    f"{year}. Los nombres deben ser únicos para poder detectar "
+                    "el archivo real sin ambigüedad."
+                )
+
+            records.append(record)
+            markdown_path = save_virtual_files(
+                year,
+                records,
+                master_path=master_path,
+            )
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(
+                self,
+                "No se pudo crear el archivo ficticio",
+                str(error),
+            )
+            return
+
+        self._append_virtual_file_record(
+            record,
+            master_path,
+            relative_folder,
+        )
+        self._sync_scrollbars()
+        self.row_count_changed.emit(self.rowCount())
+
+        QtWidgets.QMessageBox.information(
+            self,
+            "Archivo ficticio creado",
+            (
+                f"Se guardó '{record['filename']}' como archivo pendiente.\n\n"
+                f"Documento: {markdown_path}"
+            ),
+        )
+
+    def _start_virtual_metadata_application(
+        self,
+        year: str,
+        master_path: Path,
+        records: list[dict[str, Any]],
+    ) -> None:
+        """Apply reserved metadata to newly matched files in a worker thread."""
+        active = [
+            dict(record)
+            for record in records
+            if record.get("status") == "matched"
+            and record.get("metadata_status", "pending")
+            not in {"applied", "unsupported"}
+        ]
+        if not active or (
+            self._virtual_metadata_apply_thread is not None
+            and self._virtual_metadata_apply_thread.isRunning()
+        ):
+            return
+
+        worker = VirtualFileMetadataApplyThread(
+            year,
+            str(master_path),
+            active,
+            self,
+        )
+        worker.progress.connect(self._on_virtual_metadata_apply_progress)
+        worker.completed.connect(self._on_virtual_metadata_apply_completed)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(
+            lambda current=worker: setattr(
+                self,
+                "_virtual_metadata_apply_thread",
+                None,
+            )
+            if self._virtual_metadata_apply_thread is current
+            else None
+        )
+        self._virtual_metadata_apply_thread = worker
+        self.setEnabled(False)
+        worker.start()
+
+    @QtCore.pyqtSlot(int, int, str)
+    def _on_virtual_metadata_apply_progress(
+        self,
+        index: int,
+        total: int,
+        filename: str,
+    ) -> None:
+        if self.progress_bar is not None:
+            self.progress_bar.setMaximum(max(1, total))
+            self.progress_bar.setValue(index)
+        if self.progress_label is not None:
+            self.progress_label.setText(
+                f"Aplicando metadatos reservados ({index}/{total}) "
+                f"{filename}"
+            )
+
+    @QtCore.pyqtSlot(object)
+    def _on_virtual_metadata_apply_completed(self, report: object) -> None:
+        self.setEnabled(True)
+        if not isinstance(report, dict):
+            return
+
+        counts = {
+            key: len(report.get(key, []))
+            for key in (
+                "applied", "partial", "blocked", "unsupported", "failed"
+            )
+        }
+        updated_items = (
+            report.get("applied", [])
+            + report.get("partial", [])
+        )
+        for item in updated_items:
+            relative_path = str(item.get("path", "")).replace("\\", "/")
+            if relative_path:
+                absolute_path = Path(self._current_folder)
+                try:
+                    absolute_path = (
+                        find_master_folder(
+                            self._selected_year_full(),
+                            base_root=config.BASE_INTERNAL_ROOT,
+                        ).resolve()
+                        / relative_path
+                    )
+                    self.invalidate_folder(str(absolute_path.parent))
+                except Exception:
+                    pass
+
+        if self._current_folder:
+            current_folder = self._current_folder
+            self.load_folder(current_folder)
+
+        details = [
+            f"Aplicados: {counts['applied']}",
+            f"Parciales: {counts['partial']}",
+            f"Bloqueados por comentarios ajenos: {counts['blocked']}",
+            f"Formato no compatible: {counts['unsupported']}",
+            f"Errores: {counts['failed']}",
+        ]
+        for category in ("partial", "blocked", "unsupported", "failed"):
+            for item in report.get(category, [])[:5]:
+                reason = str(item.get("reason", "")).strip()
+                filename = str(item.get("filename", "")).strip()
+                if reason:
+                    details.append(f"{filename}: {reason}")
+
+        if any(counts.values()):
+            if counts["partial"] or counts["blocked"] or counts["unsupported"] or counts["failed"]:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Resultado de metadatos reservados",
+                    "\n".join(details),
+                )
+            else:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Metadatos reservados aplicados",
+                    "\n".join(details),
+                )
+
+    def reconcile_virtual_files_now(self) -> None:
+        """Search the complete annual master for exact virtual-file matches."""
+        try:
+            year, master_path, _relative_folder = self._virtual_file_context()
+            inventory = scan_year_inventory(
+                year,
+                base_root=config.BASE_INTERNAL_ROOT,
+            )
+            report = reconcile_virtual_file_records(
+                year,
+                inventory["files"],
+                master_path=master_path,
+            )
+            stored = load_virtual_files(year, master_path=master_path)
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                [
+                    dict(record)
+                    for record in stored["virtual_files"]
+                    if record.get("status") == "matched"
+                ],
+            )
+
+            # Remove only the synthetic rows; physical rows and their selection
+            # remain untouched. Re-add the still-pending/conflicting records.
+            for row in range(self.rowCount() - 1, -1, -1):
+                if self._is_virtual_file_row(row):
+                    self.removeRow(row)
+            self._virtual_file_records.clear()
+            self._append_virtual_file_rows(
+                self._folder_load_generation,
+                self._current_folder,
+            )
+            self._sync_scrollbars()
+            self.row_count_changed.emit(self.rowCount())
+
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Búsqueda de archivos reales",
+                str(error),
+            )
+            return
+
+        matched = report.get("matched", [])
+        conflicts = report.get("conflicts", [])
+        detached = report.get("detached", [])
+        lines = [
+            f"Videos asociados: {len(matched)}",
+            f"Conflictos: {len(conflicts)}",
+            f"Fichas recuperadas como ficticias: {len(detached)}",
+        ]
+        for item in detached[:8]:
+            lines.append(
+                f"RECUPERADO: {item.get('filename', '')} — "
+                f"ruta anterior: {item.get('previous_path', '')}"
+            )
+        for item in matched[:8]:
+            lines.append(
+                f"ASOCIADO: {item.get('filename', '')} → "
+                f"{item.get('matched_path', '')}"
+            )
+        for item in conflicts[:8]:
+            lines.append(
+                f"CONFLICTO: {item.get('filename', '')} — "
+                f"{item.get('reason', '')}"
+            )
+        if not matched and not conflicts:
+            lines.append(
+                "No se encontró un video con nombre exacto para las fichas pendientes."
+            )
+
+        if conflicts:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Búsqueda completada con conflictos",
+                "\n".join(lines),
+            )
+        else:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Búsqueda completada",
+                "\n".join(lines),
+            )
+
     def contextMenuEvent(self, event: QtGui.QContextMenuEvent):
         pos = event.pos()
 
@@ -1180,10 +1893,26 @@ class FileTableWidget(QtWidgets.QTableWidget):
             }
         """)
 
+        if not cell:
+            if header or corner:
+                return super().contextMenuEvent(event)
+            menu.addAction(
+                "Crear archivo ficticio...",
+                self.create_virtual_file,
+            )
+            menu.exec(event.globalPos())
+            event.accept()
+            return
+
         if cell:
             index = self.indexAt(pos)
             if index.isValid():
-                
+                menu.addAction(
+                    "Crear archivo ficticio...",
+                    self.create_virtual_file,
+                )
+                menu.addSeparator()
+
                 logical_col = index.column()
                 logical_key = self.COLUMNS[logical_col][1]
                 
@@ -1194,18 +1923,117 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 )
 
                 self.setCurrentCell(index.row(), index.column())
-                
+
+                if self._is_virtual_file_row(index.row()):
+                    virtual_row = index.row()
+                    if logical_key != "audio":
+                        menu.addAction(
+                            "Editar esta celda",
+                            self.edit_current_cell,
+                        )
+
+                    if logical_key not in ("audio", "duration", "filename"):
+                        menu.addAction(
+                            "Pegar datos desde esta columna",
+                            lambda r=virtual_row, c=logical_col: self.paste_from_column(r, c),
+                        )
+                        menu.addAction(
+                            "Rellenar esta columna con un dato",
+                            lambda c=logical_col: self.fill_column_from_input(c),
+                        )
+                        menu.addSeparator()
+
+                    if logical_key in ("album", "artist"):
+                        menu.addSeparator()
+                        self._add_season_context_menu(
+                            menu,
+                            virtual_row,
+                            logical_col,
+                        )
+
+                    elif logical_key == "track":
+                        menu.addSeparator()
+                        self._add_virtual_track_context_menu(menu, virtual_row)
+
+                    elif logical_key == "release_date":
+                        menu.addSeparator()
+                        release_menu = menu.addMenu("Obtener fechas del filename")
+                        release_menu.addAction(
+                            "Obtener solo desde este archivo",
+                            lambda r=virtual_row: self._save_release_date_from_filename(r),
+                        )
+                        release_menu.addAction(
+                            "Asignar a toda esta columna",
+                            self._save_release_dates_from_filenames,
+                        )
+
+                    elif logical_key == "disk":
+                        menu.addSeparator()
+                        disk_menu = menu.addMenu(
+                            "Agregar numero de disco/temporada"
+                        )
+                        disk_menu.addAction(
+                            "Aplicar solo a este archivo",
+                            lambda r=virtual_row: self._apply_disk_season_to_row(r),
+                        )
+                        disk_menu.addAction(
+                            "Aplicar en toda la columna",
+                            lambda c=logical_col: self._apply_disk_season_to_column(c),
+                        )
+
+                    elif logical_key == "genre":
+                        menu.addSeparator()
+                        genre_menu = menu.addMenu("Colocar tipo a toda la columna")
+                        for genre_value in ("Episode", "Movie", "Soundtrack", "Short"):
+                            genre_menu.addAction(
+                                genre_value,
+                                lambda _checked=False, value=genre_value: self.fill_genre_column_with_value(value),
+                            )
+                        self._add_genre_single_context_menu(
+                            menu,
+                            virtual_row,
+                            logical_col,
+                        )
+
+                    menu.addAction(
+                        "Buscar video real por nombre...",
+                        self.reconcile_virtual_files_now,
+                    )
+                    menu.addSeparator()
+                    menu.addAction("Copiar celda", self.copy_current_cell)
+                    menu.addAction("Copiar fila", self.copy_current_row)
+                    menu.addSeparator()
+                    menu.addAction(
+                        "Copiar columna completa",
+                        lambda col=logical_col: self.copy_column(
+                            col,
+                            include_header=True,
+                        ),
+                    )
+                    menu.addAction(
+                        "Copiar tabla con encabezados",
+                        lambda: self.copy_all(True),
+                    )
+                    menu.exec(event.globalPos())
+                    event.accept()
+                    return
+
                 if logical_key not in ("audio", "duration"):
                     menu.addAction("Editar esta celda", self.edit_current_cell)
                     menu.addAction("Pegar datos desde esta celda", self.paste_from_current_cell)
-                    menu.addAction(
-                        "Pegar y Rellenar esta columna",
-                        lambda col=logical_col: self.fill_column_from_clipboard(col),
-                    )
-                    menu.addAction(
-                        "Rellenar esta columna con un valor",
-                        lambda col=logical_col: self.fill_column_from_input(col),
-                    )
+                    if logical_key != "filename":
+                        menu.addAction(
+                            "Pegar datos desde esta columna",
+                            lambda r=index.row(), c=logical_col: self.paste_from_column(r, c),
+                        )
+                        menu.addAction(
+                            "Pegar y Rellenar esta columna",
+                            lambda col=logical_col: self.fill_column_from_clipboard(col),
+                        )
+                        menu.addAction(
+                            "Rellenar esta columna con un dato",
+                            lambda col=logical_col: self.fill_column_from_input(col),
+                        )
                     menu.addAction(
                         "Vaciar esta columna",
                         lambda col=logical_col: self.fill_column_with_voids(col),
@@ -1481,143 +2309,276 @@ class FileTableWidget(QtWidgets.QTableWidget):
             duration_item.setText(duration_text)
             return
 
-    def fill_column_from_clipboard(self, column: int):
-        if column < 0 or column >= self.columnCount():
-            return
+    def _apply_bulk_updates_to_mixed_rows(
+        self,
+        updates_by_row: dict[int, dict[int, str]],
+        title: str,
+        description: str,
+    ) -> None:
+        """Apply changed column values to real videos and virtual records together."""
+        real_jobs: list[MetadataSaveJob] = []
+        virtual_changes: dict[str, dict[str, Any]] = {}
+        real_count = 0
+        virtual_count = 0
 
-        key = self.COLUMNS[column][1]
-        if key in ("audio", "duration"):
-            return
+        for row, column_updates in updates_by_row.items():
+            if row < 0 or row >= self.rowCount():
+                continue
 
-        value = QtWidgets.QApplication.clipboard().text()
-        if not value.strip():
-            return
-        
-        jobs = []
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if path and os.path.exists(path):
-                jobs.append(
-                    MetadataSaveJob(
-                        row=row,
-                        path=path,
-                        updates={key: value},
-                        replace_foreign_comments=False,
-                    )
+            updates_by_key: dict[str, str] = {}
+            for column, raw_value in column_updates.items():
+                if column < 0 or column >= self.columnCount():
+                    continue
+
+                key = self.COLUMNS[column][1]
+                if key in {"audio", "duration", "filename"}:
+                    continue
+
+                value = str(raw_value).strip()
+                item = self.item(row, column)
+                current_value = item.text().strip() if item is not None else ""
+                if current_value == value:
+                    continue
+
+                updates_by_key[key] = value
+
+            if not updates_by_key:
+                continue
+
+            if self._is_virtual_file_row(row):
+                record_id = self._virtual_file_id_for_row(row)
+                if not record_id:
+                    continue
+                entry = virtual_changes.setdefault(
+                    record_id,
+                    {"row": row, "updates": {}},
                 )
+                entry["updates"].update(updates_by_key)
+                virtual_count += 1
+                continue
 
-        if not jobs or not self._confirm_bulk_operation(
-            "Rellenar columna desde el portapapeles",
-            "Se aplicará el mismo valor del portapapeles a la columna.",
-            len(jobs),
+            path = self._path_for_row(row)
+            if not path or not os.path.exists(path):
+                continue
+
+            real_jobs.append(
+                MetadataSaveJob(
+                    row=row,
+                    path=path,
+                    updates=updates_by_key,
+                    replace_foreign_comments=False,
+                )
+            )
+            real_count += 1
+
+        virtual_count = len(virtual_changes)
+        affected_count = real_count + virtual_count
+        if affected_count <= 0:
+            QtWidgets.QMessageBox.information(
+                self,
+                title,
+                "No hay valores diferentes que actualizar. Las celdas que ya coinciden se omitieron.",
+            )
+            return
+
+        if real_count and virtual_count:
+            reply = QtWidgets.QMessageBox.warning(
+                self,
+                title,
+                (
+                    f"{description}\n\n"
+                    "ADVERTENCIA: esta operación masiva modificará ambos tipos de elementos:\n"
+                    f"• Videos reales: {real_count}\n"
+                    f"• Archivos ficticios: {virtual_count}\n\n"
+                    "Los valores que ya coincidan se omitirán. ¿Deseas continuar?"
+                ),
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+        elif not self._confirm_bulk_operation(
+            title,
+            description,
+            affected_count,
         ):
             return
 
         foreign_entries: list[tuple[str, str]] = []
         collecting_all = False
-        if key in COMMENT_KEYS:
-            for job in jobs:
-                can_continue, collecting_all, replace_foreign = self._foreign_comment_resolution(
-                    job.path,
-                    foreign_entries,
-                    collecting_all,
-                    batch_mode=True,
-                )
-                if not can_continue:
-                    return
-                job.replace_foreign_comments = replace_foreign
+        for job in real_jobs:
+            if not any(key in COMMENT_KEYS for key in job.updates):
+                continue
+            can_continue, collecting_all, replace_foreign = self._foreign_comment_resolution(
+                job.path,
+                foreign_entries,
+                collecting_all,
+                batch_mode=True,
+            )
+            if not can_continue:
+                return
+            job.replace_foreign_comments = replace_foreign
 
         if not self._show_foreign_comment_summary(foreign_entries):
             return
 
-        self._run_metadata_jobs(jobs)
-            
+        if virtual_changes:
+            try:
+                year, master_path, _relative_folder = self._virtual_file_context()
+                stored = load_virtual_files(year, master_path=master_path)
+                records = [dict(record) for record in stored["virtual_files"]]
+                updated_records: dict[str, dict[str, Any]] = {}
+
+                for record_id, change in virtual_changes.items():
+                    target = next(
+                        (
+                            record
+                            for record in records
+                            if record.get("id") == record_id
+                        ),
+                        None,
+                    )
+                    if target is None:
+                        raise ValueError(
+                            "Una de las fichas ficticias ya no existe en el documento anual."
+                        )
+
+                    metadata = dict(target.get("metadata", {}))
+                    metadata.update(change["updates"])
+                    target["metadata"] = metadata
+                    updated_records[record_id] = dict(target)
+
+                save_virtual_files(
+                    year,
+                    records,
+                    master_path=master_path,
+                )
+            except Exception as error:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "No se pudieron actualizar las fichas ficticias",
+                    str(error),
+                )
+                return
+
+            for record_id, target in updated_records.items():
+                self._virtual_file_records[record_id] = target
+                row = virtual_changes[record_id]["row"]
+                for key, value in virtual_changes[record_id]["updates"].items():
+                    column = self._column_index_by_key(key)
+                    item = self.item(row, column) if column >= 0 else None
+                    if item is not None:
+                        item.setText(value)
+
+        if real_jobs:
+            self._run_metadata_jobs(real_jobs)
+
+    def paste_from_column(self, start_row: int, column: int) -> None:
+        """Paste the first clipboard column downward from the selected table cell."""
+        if (
+            start_row < 0
+            or start_row >= self.rowCount()
+            or column < 0
+            or column >= self.columnCount()
+        ):
+            return
+
+        key = self.COLUMNS[column][1]
+        if key in {"audio", "duration", "filename"}:
+            return
+
+        matrix = self._parse_clipboard_matrix()
+        if not matrix:
+            return
+
+        updates_by_row: dict[int, dict[int, str]] = {}
+        for offset, source_row in enumerate(matrix):
+            target_row = start_row + offset
+            if target_row >= self.rowCount():
+                break
+            value = source_row[0] if source_row else ""
+            updates_by_row[target_row] = {column: value}
+
+        if updates_by_row:
+            self._apply_bulk_updates_to_mixed_rows(
+                updates_by_row,
+                "Pegar datos desde esta columna",
+                f"Se pegarán los valores del portapapeles hacia abajo en la columna '{key}'.",
+            )
+
+    def fill_column_from_clipboard(self, column: int):
+        if column < 0 or column >= self.columnCount():
+            return
+
+        key = self.COLUMNS[column][1]
+        if key in {"audio", "duration", "filename"}:
+            return
+
+        value = QtWidgets.QApplication.clipboard().text()
+        if not value.strip():
+            return
+
+        updates_by_row = {
+            row: {column: value}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
+            "Rellenar columna desde el portapapeles",
+            f"Se aplicará el mismo dato del portapapeles a la columna '{key}'.",
+        )
+
     def fill_column_from_input(self, column: int):
         if column < 0 or column >= self.columnCount():
             return
 
         key = self.COLUMNS[column][1]
-        if key in ("audio", "duration"):
+        if key in {"audio", "duration", "filename"}:
             return
 
         value, ok = QtWidgets.QInputDialog.getText(
             self,
             "Introducir valor",
-            f"Ingrese el nuevo valor para rellenar esta columna '{key}':"
+            f"Ingrese el dato para rellenar esta columna '{key}':"
         )
 
         if not ok or not value.strip():
             return
 
-        jobs = []
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if path and os.path.exists(path):
-                jobs.append(
-                    MetadataSaveJob(
-                        row=row,
-                        path=path,
-                        updates={key: value},
-                        replace_foreign_comments=False,
-                    )
-                )
-
-        if not jobs or not self._confirm_bulk_operation(
-            "Rellenar columna con un valor",
-            f"Se aplicará el valor indicado a la columna '{key}'.",
-            len(jobs),
-        ):
-            return
-
-        if key in COMMENT_KEYS:
-            for job in jobs:
-                status, existing_text = comment_status_from_path(job.path)
-                if status == "foreign":
-                    dlg = ForeignCommentDialog(self, existing_text)
-                    if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-                        return
-                    job.replace_foreign_comments = True
-
-        self._run_metadata_jobs(jobs)
+        updates_by_row = {
+            row: {column: value}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
+            "Rellenar esta columna con un dato",
+            f"Se aplicará el dato indicado a la columna '{key}'.",
+        )
 
     def fill_column_with_voids(self, column: int):
         if column < 0 or column >= self.columnCount():
             return
 
         key = self.COLUMNS[column][1]
-        if key in ("audio", "duration"):
+        if key in ("audio", "duration", "filename"):
             return
 
-        jobs = []
+        updates_by_row: dict[int, dict[int, str]] = {}
         for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if path and os.path.exists(path):
-                jobs.append(
-                    MetadataSaveJob(
-                        row=row,
-                        path=path,
-                        updates={key: ""},
-                        replace_foreign_comments=False,
-                    )
-                )
+            item = self.item(row, column)
+            if item is None or not item.text().strip():
+                continue
+            updates_by_row[row] = {column: ""}
 
-        if not jobs or not self._confirm_bulk_operation(
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Vaciar columna",
-            f"Se eliminarán los valores de la columna '{key}'. Asegúrate de respaldar la información.",
-            len(jobs),
-        ):
-            return
-
-        if key in COMMENT_KEYS:
-            for job in jobs:
-                status, existing_text = comment_status_from_path(job.path)
-                if status == "foreign":
-                    dlg = ForeignCommentDialog(self, existing_text)
-                    if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-                        return
-                    job.replace_foreign_comments = True
-
-        self._run_metadata_jobs(jobs)
+            (
+                f"Se eliminarán únicamente los valores existentes de la "
+                f"columna '{key}'. Las celdas que ya estén vacías se omitirán."
+            ),
+        )
 
     def _genre_column(self) -> int:
         for index, (_, key) in enumerate(self.COLUMNS):
@@ -1631,27 +2592,15 @@ class FileTableWidget(QtWidgets.QTableWidget):
         if column < 0 or self.rowCount() <= 0:
             return
 
-        jobs = []
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
-
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={"genre": value},
-                    replace_foreign_comments=False,
-                )
-            )
-
-        if jobs and self._confirm_bulk_operation(
+        updates_by_row = {
+            row: {column: value}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Colocar tipo a toda la columna",
-            f"Se establecerá el tipo '{value}' para los archivos de esta carpeta.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+            f"Se establecerá el tipo '{value}' para todos los archivos reales y ficticios.",
+        )
 
     def _release_date_from_filename(self, path: str) -> str:
         filename = os.path.basename(path)
@@ -1673,11 +2622,16 @@ class FileTableWidget(QtWidgets.QTableWidget):
         return -1
 
     def _save_release_date_from_filename(self, row: int) -> None:
-        path = self._path_for_row(row)
-        if not path or not os.path.exists(path):
-            return
+        if self._is_virtual_file_row(row):
+            filename_item = self.item(row, self._filename_column())
+            source_name = filename_item.text() if filename_item else ""
+        else:
+            path = self._path_for_row(row)
+            if not path or not os.path.exists(path):
+                return
+            source_name = path
 
-        value = self._release_date_from_filename(path)
+        value = self._release_date_from_filename(source_name)
         if not value:
             return
 
@@ -1688,35 +2642,34 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._save_row_updates(row, {release_col: value})
 
     def _save_release_dates_from_filenames(self) -> None:
-        if self.rowCount() <= 0:
+        release_col = self._release_date_column_index()
+        if self.rowCount() <= 0 or release_col < 0:
             return
 
-        jobs: list[MetadataSaveJob] = []
-
+        updates_by_row: dict[int, dict[int, str]] = {}
         for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
+            if self._is_virtual_file_row(row):
+                filename_item = self.item(row, self._filename_column())
+                source_name = filename_item.text() if filename_item else ""
+            else:
+                path = self._path_for_row(row)
+                if not path or not os.path.exists(path):
+                    continue
+                source_name = path
 
-            value = self._release_date_from_filename(path)
+            value = self._release_date_from_filename(source_name)
             if not value:
                 continue
+            updates_by_row[row] = {release_col: value}
 
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={"release_date": value},
-                    replace_foreign_comments=False,
-                )
-            )
-
-        if jobs and self._confirm_bulk_operation(
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Obtener fechas del filename",
-            "Se actualizarán las fechas de lanzamiento obtenidas de los nombres de archivo.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+            (
+                "Se actualizarán las fechas de lanzamiento obtenidas de los nombres "
+                "de archivo, tanto reales como ficticios."
+            ),
+        )
             
     def _selected_year_full(self) -> str:
         window = self.window()
@@ -1768,31 +2721,18 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
         if column < 0 or column >= self.columnCount():
             return
-        if self.COLUMNS[column][1] in ("audio", "duration"):
+        if self.COLUMNS[column][1] in ("audio", "duration", "filename"):
             return
 
-        jobs: list[MetadataSaveJob] = []
-
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
-
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={self.COLUMNS[column][1]: px},
-                    replace_foreign_comments=False,
-                )
-            )
-
-        if jobs and self._confirm_bulk_operation(
+        updates_by_row = {
+            row: {column: px}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Agregar número de disco/temporada",
-            f"Se aplicará el número '{px}' a la columna seleccionada.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+            f"Se aplicará el número '{px}' a toda la columna.",
+        )
     
     def set_overwrite_1_hidden(self, hidden: bool) -> None:
         for column, (_, key) in enumerate(self.COLUMNS):
@@ -1844,30 +2784,23 @@ class FileTableWidget(QtWidgets.QTableWidget):
             self._save_row_updates(only_row, {column: value})
             return
 
-        jobs: list[MetadataSaveJob] = []
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
-
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={key: value},
-                    replace_foreign_comments=False,
-                )
-            )
-
-        if jobs and self._confirm_bulk_operation(
+        updates_by_row = {
+            row: {column: value}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Aplicar temporada a toda la columna",
-            f"Se aplicará el valor '{value}' a todos los archivos de la columna.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+            f"Se aplicará el valor '{value}' a la columna '{key}'.",
+        )
 
 
-    def _add_season_context_menu(self, menu: QtWidgets.QMenu, row: int, column: int) -> None:
+    def _add_season_context_menu(
+        self,
+        menu: QtWidgets.QMenu,
+        row: int,
+        column: int,
+    ) -> None:
         key = self.COLUMNS[column][1]
         if key not in ("album", "artist"):
             return
@@ -1893,6 +2826,14 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 name,
                 lambda _checked=False, col=column, v=name: self._apply_value_to_column(col, v),
             )
+
+    def _add_virtual_track_context_menu(
+        self,
+        menu: QtWidgets.QMenu,
+        row: int,
+    ) -> None:
+        """Use the same row and whole-column track actions for virtual files."""
+        self._add_track_context_menu(menu, row)
 
 
     def _add_genre_single_context_menu(self, menu: QtWidgets.QMenu, row: int, column: int) -> None:

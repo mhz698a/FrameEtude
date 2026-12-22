@@ -7,7 +7,7 @@ Genera un Markdown con:
 - ## Master Folders
 
 Búsqueda:
-E:\\_Internal\\{year}\\{prefix}. ___[master]\\...
+config.BASE_INTERNAL_ROOT\\{year}\\{prefix}. ___[master]\\...
 
 Donde:
 prefix = f"{int(year) - 2003:02d}. "
@@ -15,25 +15,24 @@ prefix = f"{int(year) - 2003:02d}. "
 
 from __future__ import annotations
 
-import os
 import sys
 import traceback
 import ctypes
 from pathlib import Path
 from collections import defaultdict
 
-from functools import cmp_to_key
-
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from PyQt6 import QtGui
 
 import config
+from year_planner_inventory import find_master_folder as find_year_master_folder
+from year_planner_storage import (
+    preserve_planner_section,
+    resolve_year_markdown_path,
+)
 
-_strcmp_logical = ctypes.windll.shlwapi.StrCmpLogicalW
 
-
-BASE_ROOT = Path(r"E:\_Internal")
-root = os.path.join("E:\\", "_Internal")
+BASE_ROOT = Path(config.BASE_INTERNAL_ROOT).expanduser()
 
 STRUCT_BLOCK = '''```toml
 [title] = ""
@@ -57,12 +56,6 @@ STRUCT_BLOCK = '''```toml
 """
 ```'''
 
-def windows_sort_key(path: Path):
-    return path
-
-def windows_compare(a: Path, b: Path):
-    return _strcmp_logical(a.name, b.name)
-
 def ask_year() -> int:
     raw = input("Year: ").strip()
     if not raw.isdigit():
@@ -74,27 +67,8 @@ def ask_year() -> int:
 
 
 def find_master_folder(year: int) -> Path:
-    prefix = f"{year - 2003:02d}. "
-    year_dir = BASE_ROOT / str(year)
-
-    if not year_dir.exists():
-        raise FileNotFoundError(f"Year folder does not exist: {year_dir}")
-
-    candidates = [
-        p for p in year_dir.iterdir()
-        if p.is_dir() and "___[" in p.name and p.name.startswith(prefix)
-    ]
-
-    if not candidates:
-        raise FileNotFoundError(
-            f"No master folder found in {year_dir} with prefix {prefix!r} and '___['"
-        )
-
-    if len(candidates) > 1:
-        # Si por algún motivo hubiera más de uno, toma el primero ordenado.
-        candidates.sort(key=cmp_to_key(windows_compare))
-
-    return candidates[0]
+    """Use the same unambiguous master-folder resolver as the annual planner."""
+    return find_year_master_folder(year, base_root=BASE_ROOT)
 
 
 def is_valid_folder(folder: Path) -> bool:
@@ -206,13 +180,14 @@ def main_all() -> int:
             groups = collect_folders_with_mp4(master_dir)
             md = render_markdown(year, master_dir, groups)
 
-            year_path = os.path.join(root, str(year))
-            prefix = f"{int(year) - 2003:02d}"
-            master = [f for f in os.listdir(year_path) if f.startswith(f"{prefix}. ___[")]
-            wroad_folder = Path(master[0]) / f"{prefix}. wroad"
-
-            # output_path = Path.cwd() / f"The_Year_{year}.md"
-            output_path = BASE_ROOT / str(year) / wroad_folder / f"The_Year_{year}.md"
+            output_path = resolve_year_markdown_path(
+                year,
+                master_path=master_dir,
+            )
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            if output_path.exists():
+                previous_markdown = output_path.read_text(encoding="utf-8")
+                md = preserve_planner_section(md, previous_markdown)
             output_path.write_text(md, encoding="utf-8")
 
             print(str(output_path))
@@ -245,18 +220,16 @@ def main() -> int:
         groups = collect_folders_with_mp4(master_dir)
         md = render_markdown(year, master_dir, groups)
 
-        year_path = BASE_ROOT / str(year)
-        prefix = f"{year - 2003:02d}"
-
-        master = next(
-            f for f in os.listdir(year_path)
-            if f.startswith(f"{prefix}. ___[")
+        output_path = resolve_year_markdown_path(
+            year,
+            master_path=master_dir,
         )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        wroad_folder = year_path / master / f"{prefix}. wroad"
-        wroad_folder.mkdir(parents=True, exist_ok=True)
-
-        output_path = wroad_folder / f"The_Year_{year}.md"
+        # Conservar el bloque del planeador al regenerar el inventario.
+        if output_path.exists():
+            previous_markdown = output_path.read_text(encoding="utf-8")
+            md = preserve_planner_section(md, previous_markdown)
 
         # Si existe preguntar si desea conservarlo como antiguo.
         if output_path.exists():
