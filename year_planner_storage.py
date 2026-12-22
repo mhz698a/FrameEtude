@@ -754,10 +754,11 @@ def reconcile_virtual_file_records(
     """
     Associate pending placeholders with unique real files by exact filename.
 
-    Matching is case-insensitive but never fuzzy. Multiple physical candidates,
-    duplicate placeholder names, or a duplicate planner entry remain conflicts.
-    The virtual-file block and planner block are written in one atomic Markdown
-    replacement so dates and ordering survive the association.
+    Matching is case-insensitive but never fuzzy. If a previously matched
+    physical path disappears from the inventory, its planner reference returns
+    to the virtual item before matching again. Ambiguous candidates remain
+    conflicts. The planner and virtual-file blocks are replaced in one atomic
+    Markdown write.
     """
     year_text = _normalize_year(year)
     markdown_path = resolve_year_markdown_path(
@@ -786,18 +787,97 @@ def reconcile_virtual_file_records(
             "matched": [],
             "conflicts": [],
             "pending": [],
+            "detached": [],
             "changed": False,
         }
 
     pending_paths, scheduled_paths = parse_planner_section(markdown, year_text)
+    records_changed = False
+    planner_changed = False
+    detached: list[dict[str, str]] = []
+
+    inventory_by_path = {
+        str(entry.get("relative_path", "")).casefold(): str(
+            entry.get("relative_path", "")
+        )
+        for entry in inventory_files
+        if str(entry.get("relative_path", "")).strip()
+    }
+
+    # Recover matched records whose physical path no longer appears in the
+    # annual inventory. Restore their virtual planner reference so the item is
+    # visible and can be matched again without losing its schedule position.
+    planned_before_recovery = set(pending_paths)
+    for paths in scheduled_paths.values():
+        planned_before_recovery.update(paths)
+
+    for record in records:
+        if record["status"] != "matched":
+            continue
+
+        old_path = record["matched_path"]
+        current_path = inventory_by_path.get(old_path.casefold())
+        current_filename = (
+            Path(current_path).name if current_path else ""
+        )
+        if (
+            current_path is not None
+            and current_filename.casefold() == record["filename"].casefold()
+        ):
+            continue
+
+        virtual_path = virtual_plan_path(record["id"])
+        virtual_already_planned = virtual_path in planned_before_recovery
+        if old_path in pending_paths:
+            if virtual_already_planned:
+                pending_paths = [
+                    path for path in pending_paths if path != old_path
+                ]
+            else:
+                pending_paths = [
+                    virtual_path if path == old_path else path
+                    for path in pending_paths
+                ]
+            planner_changed = True
+
+        for day, paths in list(scheduled_paths.items()):
+            if old_path not in paths:
+                continue
+            if virtual_already_planned:
+                scheduled_paths[day] = [
+                    path for path in paths if path != old_path
+                ]
+            else:
+                scheduled_paths[day] = [
+                    virtual_path if path == old_path else path
+                    for path in paths
+                ]
+            planner_changed = True
+
+        record["status"] = "pending"
+        record["matched_path"] = ""
+        record["conflict_reason"] = ""
+        record["metadata_status"] = "pending"
+        record["metadata_applied_fields"] = []
+        record["metadata_error"] = ""
+        records_changed = True
+        detached.append(
+            {
+                "id": record["id"],
+                "filename": record["filename"],
+                "previous_path": old_path,
+            }
+        )
+
+    records_by_name: dict[str, list[VirtualFileRecord]] = {}
     active_records = [
         record for record in records
         if record["status"] in {"pending", "conflict"}
     ]
-
-    records_by_name: dict[str, list[VirtualFileRecord]] = {}
     for record in active_records:
-        records_by_name.setdefault(record["filename"].casefold(), []).append(record)
+        records_by_name.setdefault(
+            record["filename"].casefold(), []
+        ).append(record)
 
     files_by_name: dict[str, list[dict[str, str]]] = {}
     for entry in inventory_files:
@@ -816,8 +896,6 @@ def reconcile_virtual_file_records(
     matched: list[dict[str, str]] = []
     conflicts: list[dict[str, str]] = []
     pending: list[dict[str, str]] = []
-    records_changed = False
-    planner_changed = False
 
     for record in active_records:
         filename_key = record["filename"].casefold()
@@ -920,6 +998,7 @@ def reconcile_virtual_file_records(
             "matched": matched,
             "conflicts": conflicts,
             "pending": pending,
+            "detached": detached,
             "changed": False,
         }
 
@@ -984,6 +1063,7 @@ def reconcile_virtual_file_records(
         "matched": matched,
         "conflicts": conflicts,
         "pending": pending,
+        "detached": detached,
         "changed": True,
     }
 
