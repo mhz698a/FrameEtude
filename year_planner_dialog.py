@@ -142,6 +142,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         )
         self._duration_cache: dict[str, str] = {}
         self._duration_requested: set[str] = set()
+        self._duration_path_to_relative: dict[str, str] = {}
         self._duration_threads: list[DurationFetchThread] = []
 
         self.setWindowTitle(f"Planeador anual — {self.year}")
@@ -968,11 +969,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         if not jobs:
             return
 
+        self._duration_path_to_relative.update(path_to_relative)
         worker = DurationFetchThread(jobs, self)
-        worker.duration_ready.connect(
-            lambda path, value, mapping=path_to_relative:
-                self._on_duration_ready(mapping.get(path, ""), value)
-        )
+        worker.duration_ready.connect(self._on_duration_probe_ready)
         worker.finished.connect(
             lambda current=worker: self._duration_threads.remove(current)
             if current in self._duration_threads
@@ -981,6 +980,19 @@ class YearPlannerDialog(QtWidgets.QDialog):
         worker.finished.connect(worker.deleteLater)
         self._duration_threads.append(worker)
         worker.start()
+
+    @QtCore.pyqtSlot(str, str)
+    def _on_duration_probe_ready(
+        self,
+        physical_path: str,
+        duration_text: str,
+    ) -> None:
+        relative_path = self._duration_path_to_relative.pop(
+            physical_path,
+            "",
+        )
+        if relative_path:
+            self._on_duration_ready(relative_path, duration_text)
 
     @QtCore.pyqtSlot(str, str)
     def _on_duration_ready(
