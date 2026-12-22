@@ -594,6 +594,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._title_cache: dict[str, str] = {}
         self._title_requested: set[str] = set()
         self._title_fetch_thread: PlannerTitleFetchThread | None = None
+        self._available_items: dict[str, QtWidgets.QListWidgetItem] = {}
+        self._plan_items: dict[str, QtWidgets.QTreeWidgetItem] = {}
         self._virtual_records: dict[str, dict[str, object]] = {}
         self._virtual_plan_paths: set[str] = set()
         self._pending_paths: list[str] = []
@@ -1136,17 +1138,13 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
     def _refresh_entry_label(self, relative_path: str) -> None:
         label = self._entry_label(relative_path)
-        for index in range(self.available_list.count()):
-            item = self.available_list.item(index)
-            if str(item.data(PATH_ROLE) or "") == relative_path:
-                item.setText(label)
+        available_item = self._available_items.get(relative_path)
+        if available_item is not None:
+            available_item.setText(label)
 
-        for group_index in range(self.plan_tree.topLevelItemCount()):
-            group = self.plan_tree.topLevelItem(group_index)
-            for child_index in range(group.childCount()):
-                child = group.child(child_index)
-                if str(child.data(0, PATH_ROLE) or "") == relative_path:
-                    child.setText(0, label)
+        plan_item = self._plan_items.get(relative_path)
+        if plan_item is not None:
+            plan_item.setText(0, label)
 
     @QtCore.pyqtSlot(str, str)
     def _on_title_ready(self, relative_path: str, title: str) -> None:
@@ -1709,6 +1707,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
             planned_paths.update(paths)
 
         self.available_list.clear()
+        self._available_items.clear()
+        self._plan_items.clear()
         ordered_paths = sorted(
             self._entries,
             key=lambda value: (
@@ -1728,6 +1728,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             item.setToolTip(relative_path)
             self._style_virtual_item(item, relative_path)
             self.available_list.addItem(item)
+            self._available_items[relative_path] = item
 
         self.plan_tree.clear()
 
@@ -1757,6 +1758,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             item.setToolTip(0, relative_path)
             self._style_virtual_item(item, relative_path)
             pending_group.addChild(item)
+            self._plan_items[relative_path] = item
 
         for day in sorted(self._scheduled_paths):
             paths = self._scheduled_paths[day]
@@ -1794,6 +1796,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 item.setToolTip(0, f"{day}\n{relative_path}")
                 self._style_virtual_item(item, relative_path)
                 day_group.addChild(item)
+                self._plan_items[relative_path] = item
 
         self.plan_tree.expandAll()
 
