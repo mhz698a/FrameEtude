@@ -873,41 +873,39 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._save_row_updates(row, {track_col: ""})
 
     def _assign_remaining_track_numbers(self, total_override: int | None = None) -> None:
-        total = total_override if total_override is not None and total_override > 0 else self.rowCount()
+        row_total = self.rowCount()
         track_col = self._track_column_index()
-        if track_col < 0 or total <= 0:
+        if track_col < 0 or row_total <= 0:
             return
 
-        used = self._used_track_numbers()
-        available = [n for n in range(1, total + 1) if n not in used]
-
-        jobs: list[MetadataSaveJob] = []
-        for row in range(self.rowCount()):
-            if not available:
-                break
-
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
-            if self._track_number_from_row(row) is not None:
-                continue
-
-            number = available.pop(0)
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={"track": f"{number:02d}/{total:02d}"},
-                    replace_foreign_comments=False,
-                )
+        total = (
+            total_override
+            if total_override is not None and total_override > 0
+            else row_total
+        )
+        if total < row_total:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Numeración de pistas",
+                (
+                    f"El total indicado ({total}) no puede ser menor que "
+                    f"la cantidad de filas ({row_total})."
+                ),
             )
+            return
 
-        if jobs and self._confirm_bulk_operation(
-            "Asignar números de pista",
-            "Se asignarán los números de pista pendientes.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+        updates_by_row = {
+            row: {track_col: f"{row + 1:02d}/{total:02d}"}
+            for row in range(row_total)
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
+            "Numerar toda la columna Track",
+            (
+                "Se asignará la numeración según el orden actual de la tabla. "
+                "Los números distintos se reemplazarán y los que ya coincidan se omitirán."
+            ),
+        )
 
     def _assign_remaining_track_numbers_custom_total(self) -> None:
         current_total = self.rowCount() if self.rowCount() > 0 else 1
@@ -916,7 +914,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
             "Diferent Total Tracks",
             "Total Tracks:",
             current_total,
-            1,
+            max(1, self.rowCount()),
             99999,
             1,
         )
@@ -1011,13 +1009,16 @@ class FileTableWidget(QtWidgets.QTableWidget):
                     lambda _checked=False, n=number, r=row: self._set_track_number(r, n)
                 )
 
-        track_menu.addAction("Asignar el resto", self._assign_remaining_track_numbers)
+        track_menu.addAction(
+            "Aplicar numeración a toda la columna",
+            self._assign_remaining_track_numbers,
+        )
         track_menu.addAction(
             "Revocar numero de pista",
             lambda _checked=False, r=row: self._revoke_track_number(r),
         )
         track_menu.addAction(
-            "Asignar el resto pero con total diferente",
+            "Aplicar numeración a toda la columna con total diferente",
             lambda _checked=False: self._assign_remaining_track_numbers_custom_total(),
         )
 
@@ -1943,7 +1944,6 @@ class FileTableWidget(QtWidgets.QTableWidget):
                             menu,
                             virtual_row,
                             logical_col,
-                            virtual_only=True,
                         )
 
                     elif logical_key == "track":
@@ -1957,6 +1957,10 @@ class FileTableWidget(QtWidgets.QTableWidget):
                             "Obtener solo desde este archivo",
                             lambda r=virtual_row: self._save_release_date_from_filename(r),
                         )
+                        release_menu.addAction(
+                            "Asignar a toda esta columna",
+                            self._save_release_dates_from_filenames,
+                        )
 
                     elif logical_key == "disk":
                         menu.addSeparator()
@@ -1967,9 +1971,19 @@ class FileTableWidget(QtWidgets.QTableWidget):
                             "Aplicar solo a este archivo",
                             lambda r=virtual_row: self._apply_disk_season_to_row(r),
                         )
+                        disk_menu.addAction(
+                            "Aplicar en toda la columna",
+                            lambda c=logical_col: self._apply_disk_season_to_column(c),
+                        )
 
                     elif logical_key == "genre":
                         menu.addSeparator()
+                        genre_menu = menu.addMenu("Colocar tipo a toda la columna")
+                        for genre_value in ("Episode", "Movie", "Soundtrack", "Short"):
+                            genre_menu.addAction(
+                                genre_value,
+                                lambda _checked=False, value=genre_value: self.fill_genre_column_with_value(value),
+                            )
                         self._add_genre_single_context_menu(
                             menu,
                             virtual_row,
@@ -2588,27 +2602,15 @@ class FileTableWidget(QtWidgets.QTableWidget):
         if column < 0 or self.rowCount() <= 0:
             return
 
-        jobs = []
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
-
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={"genre": value},
-                    replace_foreign_comments=False,
-                )
-            )
-
-        if jobs and self._confirm_bulk_operation(
+        updates_by_row = {
+            row: {column: value}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Colocar tipo a toda la columna",
-            f"Se establecerá el tipo '{value}' para los archivos de esta carpeta.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+            f"Se establecerá el tipo '{value}' para todos los archivos reales y ficticios.",
+        )
 
     def _release_date_from_filename(self, path: str) -> str:
         filename = os.path.basename(path)
@@ -2650,35 +2652,34 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._save_row_updates(row, {release_col: value})
 
     def _save_release_dates_from_filenames(self) -> None:
-        if self.rowCount() <= 0:
+        release_col = self._release_date_column_index()
+        if self.rowCount() <= 0 or release_col < 0:
             return
 
-        jobs: list[MetadataSaveJob] = []
-
+        updates_by_row: dict[int, dict[int, str]] = {}
         for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
+            if self._is_virtual_file_row(row):
+                filename_item = self.item(row, self._filename_column())
+                source_name = filename_item.text() if filename_item else ""
+            else:
+                path = self._path_for_row(row)
+                if not path or not os.path.exists(path):
+                    continue
+                source_name = path
 
-            value = self._release_date_from_filename(path)
+            value = self._release_date_from_filename(source_name)
             if not value:
                 continue
+            updates_by_row[row] = {release_col: value}
 
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={"release_date": value},
-                    replace_foreign_comments=False,
-                )
-            )
-
-        if jobs and self._confirm_bulk_operation(
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Obtener fechas del filename",
-            "Se actualizarán las fechas de lanzamiento obtenidas de los nombres de archivo.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+            (
+                "Se actualizarán las fechas de lanzamiento obtenidas de los nombres "
+                "de archivo, tanto reales como ficticios."
+            ),
+        )
             
     def _selected_year_full(self) -> str:
         window = self.window()
@@ -2730,31 +2731,18 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
         if column < 0 or column >= self.columnCount():
             return
-        if self.COLUMNS[column][1] in ("audio", "duration"):
+        if self.COLUMNS[column][1] in ("audio", "duration", "filename"):
             return
 
-        jobs: list[MetadataSaveJob] = []
-
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
-
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={self.COLUMNS[column][1]: px},
-                    replace_foreign_comments=False,
-                )
-            )
-
-        if jobs and self._confirm_bulk_operation(
+        updates_by_row = {
+            row: {column: px}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Agregar número de disco/temporada",
-            f"Se aplicará el número '{px}' a la columna seleccionada.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+            f"Se aplicará el número '{px}' a toda la columna.",
+        )
     
     def set_overwrite_1_hidden(self, hidden: bool) -> None:
         for column, (_, key) in enumerate(self.COLUMNS):
@@ -2806,27 +2794,15 @@ class FileTableWidget(QtWidgets.QTableWidget):
             self._save_row_updates(only_row, {column: value})
             return
 
-        jobs: list[MetadataSaveJob] = []
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if not path or not os.path.exists(path):
-                continue
-
-            jobs.append(
-                MetadataSaveJob(
-                    row=row,
-                    path=path,
-                    updates={key: value},
-                    replace_foreign_comments=False,
-                )
-            )
-
-        if jobs and self._confirm_bulk_operation(
+        updates_by_row = {
+            row: {column: value}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Aplicar temporada a toda la columna",
-            f"Se aplicará el valor '{value}' a todos los archivos de la columna.",
-            len(jobs),
-        ):
-            self._run_metadata_jobs(jobs)
+            f"Se aplicará el valor '{value}' a la columna '{key}'.",
+        )
 
 
     def _add_season_context_menu(
@@ -2834,8 +2810,6 @@ class FileTableWidget(QtWidgets.QTableWidget):
         menu: QtWidgets.QMenu,
         row: int,
         column: int,
-        *,
-        virtual_only: bool = False,
     ) -> None:
         key = self.COLUMNS[column][1]
         if key not in ("album", "artist"):
@@ -2843,19 +2817,14 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
         season_menu = menu.addMenu("Obtener Temporada/Sp")
         single_menu = season_menu.addMenu("Aplicar solo a este archivo")
-        column_menu = (
-            None
-            if virtual_only
-            else season_menu.addMenu("Aplicar a toda la columna")
-        )
+        column_menu = season_menu.addMenu("Aplicar a toda la columna")
 
         names = self._season_names_for_row(row)
         if not names:
             a1 = single_menu.addAction("Sin valores para este año")
             a1.setEnabled(False)
-            if column_menu is not None:
-                a2 = column_menu.addAction("Sin valores para este año")
-                a2.setEnabled(False)
+            a2 = column_menu.addAction("Sin valores para este año")
+            a2.setEnabled(False)
             return
 
         for name in names:
@@ -2863,46 +2832,18 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 name,
                 lambda _checked=False, col=column, r=row, v=name: self._apply_value_to_column(col, v, only_row=r),
             )
-            if column_menu is not None:
-                column_menu.addAction(
-                    name,
-                    lambda _checked=False, col=column, v=name: self._apply_value_to_column(col, v),
-                )
+            column_menu.addAction(
+                name,
+                lambda _checked=False, col=column, v=name: self._apply_value_to_column(col, v),
+            )
 
     def _add_virtual_track_context_menu(
         self,
         menu: QtWidgets.QMenu,
         row: int,
     ) -> None:
-        """Expose row-scoped track actions without bulk-editing physical videos."""
-        total = self.rowCount()
-        if total <= 0:
-            return
-
-        track_menu = menu.addMenu("Track (EpNum)")
-        set_menu = track_menu.addMenu("Establecer numero de pista")
-        used_numbers = self._used_track_numbers(exclude_row=row)
-
-        for start in range(1, total + 1, 10):
-            end = min(start + 9, total)
-            block_menu = set_menu.addMenu(f"{start:02d}-{end:02d}")
-
-            for number in range(start, end + 1):
-                action = block_menu.addAction(f"{number:02d}/{total:02d}")
-                if number in used_numbers:
-                    action.setEnabled(False)
-                    action.setToolTip(
-                        "Este número ya está asignado a otra pista"
-                    )
-                    continue
-                action.triggered.connect(
-                    lambda _checked=False, n=number, r=row: self._set_track_number(r, n)
-                )
-
-        track_menu.addAction(
-            "Revocar numero de pista",
-            lambda _checked=False, r=row: self._revoke_track_number(r),
-        )
+        """Use the same row and whole-column track actions for virtual files."""
+        self._add_track_context_menu(menu, row)
 
 
     def _add_genre_single_context_menu(self, menu: QtWidgets.QMenu, row: int, column: int) -> None:
