@@ -2274,104 +2274,252 @@ class FileTableWidget(QtWidgets.QTableWidget):
             duration_item.setText(duration_text)
             return
 
-    def fill_column_from_clipboard(self, column: int):
-        if column < 0 or column >= self.columnCount():
-            return
+    def _apply_bulk_updates_to_mixed_rows(
+        self,
+        updates_by_row: dict[int, dict[int, str]],
+        title: str,
+        description: str,
+    ) -> None:
+        """Apply changed column values to real videos and virtual records together."""
+        real_jobs: list[MetadataSaveJob] = []
+        virtual_changes: dict[str, dict[str, Any]] = {}
+        real_count = 0
+        virtual_count = 0
 
-        key = self.COLUMNS[column][1]
-        if key in ("audio", "duration"):
-            return
+        for row, column_updates in updates_by_row.items():
+            if row < 0 or row >= self.rowCount():
+                continue
 
-        value = QtWidgets.QApplication.clipboard().text()
-        if not value.strip():
-            return
-        
-        jobs = []
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if path and os.path.exists(path):
-                jobs.append(
-                    MetadataSaveJob(
-                        row=row,
-                        path=path,
-                        updates={key: value},
-                        replace_foreign_comments=False,
-                    )
+            updates_by_key: dict[str, str] = {}
+            for column, raw_value in column_updates.items():
+                if column < 0 or column >= self.columnCount():
+                    continue
+
+                key = self.COLUMNS[column][1]
+                if key in {"audio", "duration", "filename"}:
+                    continue
+
+                value = str(raw_value).strip()
+                item = self.item(row, column)
+                current_value = item.text().strip() if item is not None else ""
+                if current_value == value:
+                    continue
+
+                updates_by_key[key] = value
+
+            if not updates_by_key:
+                continue
+
+            if self._is_virtual_file_row(row):
+                record_id = self._virtual_file_id_for_row(row)
+                if not record_id:
+                    continue
+                entry = virtual_changes.setdefault(
+                    record_id,
+                    {"row": row, "updates": {}},
                 )
+                entry["updates"].update(updates_by_key)
+                virtual_count += 1
+                continue
 
-        if not jobs or not self._confirm_bulk_operation(
-            "Rellenar columna desde el portapapeles",
-            "Se aplicará el mismo valor del portapapeles a la columna.",
-            len(jobs),
+            path = self._path_for_row(row)
+            if not path or not os.path.exists(path):
+                continue
+
+            real_jobs.append(
+                MetadataSaveJob(
+                    row=row,
+                    path=path,
+                    updates=updates_by_key,
+                    replace_foreign_comments=False,
+                )
+            )
+            real_count += 1
+
+        virtual_count = len(virtual_changes)
+        affected_count = real_count + virtual_count
+        if affected_count <= 0:
+            QtWidgets.QMessageBox.information(
+                self,
+                title,
+                "No hay valores diferentes que actualizar. Las celdas que ya coinciden se omitieron.",
+            )
+            return
+
+        if real_count and virtual_count:
+            reply = QtWidgets.QMessageBox.warning(
+                self,
+                title,
+                (
+                    f"{description}\n\n"
+                    "ADVERTENCIA: esta operación masiva modificará ambos tipos de elementos:\n"
+                    f"• Videos reales: {real_count}\n"
+                    f"• Archivos ficticios: {virtual_count}\n\n"
+                    "Los valores que ya coincidan se omitirán. ¿Deseas continuar?"
+                ),
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+        elif not self._confirm_bulk_operation(
+            title,
+            description,
+            affected_count,
         ):
             return
 
         foreign_entries: list[tuple[str, str]] = []
         collecting_all = False
-        if key in COMMENT_KEYS:
-            for job in jobs:
-                can_continue, collecting_all, replace_foreign = self._foreign_comment_resolution(
-                    job.path,
-                    foreign_entries,
-                    collecting_all,
-                    batch_mode=True,
-                )
-                if not can_continue:
-                    return
-                job.replace_foreign_comments = replace_foreign
+        for job in real_jobs:
+            if not any(key in COMMENT_KEYS for key in job.updates):
+                continue
+            can_continue, collecting_all, replace_foreign = self._foreign_comment_resolution(
+                job.path,
+                foreign_entries,
+                collecting_all,
+                batch_mode=True,
+            )
+            if not can_continue:
+                return
+            job.replace_foreign_comments = replace_foreign
 
         if not self._show_foreign_comment_summary(foreign_entries):
             return
 
-        self._run_metadata_jobs(jobs)
-            
+        if virtual_changes:
+            try:
+                year, master_path, _relative_folder = self._virtual_file_context()
+                stored = load_virtual_files(year, master_path=master_path)
+                records = [dict(record) for record in stored["virtual_files"]]
+                updated_records: dict[str, dict[str, Any]] = {}
+
+                for record_id, change in virtual_changes.items():
+                    target = next(
+                        (
+                            record
+                            for record in records
+                            if record.get("id") == record_id
+                        ),
+                        None,
+                    )
+                    if target is None:
+                        raise ValueError(
+                            "Una de las fichas ficticias ya no existe en el documento anual."
+                        )
+
+                    metadata = dict(target.get("metadata", {}))
+                    metadata.update(change["updates"])
+                    target["metadata"] = metadata
+                    updated_records[record_id] = dict(target)
+
+                save_virtual_files(
+                    year,
+                    records,
+                    master_path=master_path,
+                )
+            except Exception as error:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "No se pudieron actualizar las fichas ficticias",
+                    str(error),
+                )
+                return
+
+            for record_id, target in updated_records.items():
+                self._virtual_file_records[record_id] = target
+                row = virtual_changes[record_id]["row"]
+                for key, value in virtual_changes[record_id]["updates"].items():
+                    column = self._column_index_by_key(key)
+                    item = self.item(row, column) if column >= 0 else None
+                    if item is not None:
+                        item.setText(value)
+
+        if real_jobs:
+            self._run_metadata_jobs(real_jobs)
+
+    def paste_from_column(self, start_row: int, column: int) -> None:
+        """Paste the first clipboard column downward from the selected table cell."""
+        if (
+            start_row < 0
+            or start_row >= self.rowCount()
+            or column < 0
+            or column >= self.columnCount()
+        ):
+            return
+
+        key = self.COLUMNS[column][1]
+        if key in {"audio", "duration", "filename"}:
+            return
+
+        matrix = self._parse_clipboard_matrix()
+        if not matrix:
+            return
+
+        updates_by_row: dict[int, dict[int, str]] = {}
+        for offset, source_row in enumerate(matrix):
+            target_row = start_row + offset
+            if target_row >= self.rowCount():
+                break
+            value = source_row[0] if source_row else ""
+            updates_by_row[target_row] = {column: value}
+
+        if updates_by_row:
+            self._apply_bulk_updates_to_mixed_rows(
+                updates_by_row,
+                "Pegar datos desde esta columna",
+                f"Se pegarán los valores del portapapeles hacia abajo en la columna '{key}'.",
+            )
+
+    def fill_column_from_clipboard(self, column: int):
+        if column < 0 or column >= self.columnCount():
+            return
+
+        key = self.COLUMNS[column][1]
+        if key in {"audio", "duration", "filename"}:
+            return
+
+        value = QtWidgets.QApplication.clipboard().text()
+        if not value.strip():
+            return
+
+        updates_by_row = {
+            row: {column: value}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
+            "Rellenar columna desde el portapapeles",
+            f"Se aplicará el mismo dato del portapapeles a la columna '{key}'.",
+        )
+
     def fill_column_from_input(self, column: int):
         if column < 0 or column >= self.columnCount():
             return
 
         key = self.COLUMNS[column][1]
-        if key in ("audio", "duration"):
+        if key in {"audio", "duration", "filename"}:
             return
 
         value, ok = QtWidgets.QInputDialog.getText(
             self,
             "Introducir valor",
-            f"Ingrese el nuevo valor para rellenar esta columna '{key}':"
+            f"Ingrese el dato para rellenar esta columna '{key}':"
         )
 
         if not ok or not value.strip():
             return
 
-        jobs = []
-        for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if path and os.path.exists(path):
-                jobs.append(
-                    MetadataSaveJob(
-                        row=row,
-                        path=path,
-                        updates={key: value},
-                        replace_foreign_comments=False,
-                    )
-                )
-
-        if not jobs or not self._confirm_bulk_operation(
-            "Rellenar columna con un valor",
-            f"Se aplicará el valor indicado a la columna '{key}'.",
-            len(jobs),
-        ):
-            return
-
-        if key in COMMENT_KEYS:
-            for job in jobs:
-                status, existing_text = comment_status_from_path(job.path)
-                if status == "foreign":
-                    dlg = ForeignCommentDialog(self, existing_text)
-                    if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-                        return
-                    job.replace_foreign_comments = True
-
-        self._run_metadata_jobs(jobs)
+        updates_by_row = {
+            row: {column: value}
+            for row in range(self.rowCount())
+        }
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
+            "Rellenar esta columna con un dato",
+            f"Se aplicará el dato indicado a la columna '{key}'.",
+        )
 
     def fill_column_with_voids(self, column: int):
         if column < 0 or column >= self.columnCount():
