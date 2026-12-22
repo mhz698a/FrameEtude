@@ -60,7 +60,7 @@ class PlannerTitleFetchThread(QtCore.QThread):
                 if isinstance(value, bytes):
                     title = value.decode("utf-8", "replace").strip()
                 else:
-                    title = str(value or "").replace("\\r", " ").replace("\\n", " ").strip()
+                    title = str(value or "").replace("\r", " ").replace("\n", " ").strip()
             except Exception:
                 title = ""
 
@@ -82,7 +82,7 @@ class PlannerAvailableListWidget(QtWidgets.QListWidget):
         mime_data = QtCore.QMimeData()
         mime_data.setData(
             AVAILABLE_FILES_MIME,
-            QtCore.QByteArray("\\n".join(paths).encode("utf-8")),
+            QtCore.QByteArray("\n".join(paths).encode("utf-8")),
         )
         drag = QtGui.QDrag(self)
         drag.setMimeData(mime_data)
@@ -1116,7 +1116,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             )
             metadata = record.get("metadata", {})
             title = (
-                str(metadata.get("title", "") or "").replace("\\r", " ").replace("\\n", " ").strip()
+                str(metadata.get("title", "") or "").replace("\r", " ").replace("\n", " ").strip()
                 if isinstance(metadata, dict)
                 else ""
             )
@@ -1150,7 +1150,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
     @QtCore.pyqtSlot(str, str)
     def _on_title_ready(self, relative_path: str, title: str) -> None:
-        self._title_cache[relative_path] = str(title or "").replace("\\r", " ").replace("\\n", " ").strip()
+        self._title_cache[relative_path] = str(title or "").replace("\r", " ").replace("\n", " ").strip()
         self._refresh_entry_label(relative_path)
 
     def _on_title_fetch_finished(self, worker: PlannerTitleFetchThread) -> None:
@@ -1158,7 +1158,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             self._title_fetch_thread = None
 
     def _start_title_fetches(self) -> None:
-        if MP4 is None or (
+        if (
             self._title_fetch_thread is not None
             and self._title_fetch_thread.isRunning()
         ):
@@ -1175,7 +1175,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
             self._title_requested.add(relative_path)
             extension = str(entry.get("extension", "")).lower()
-            if extension not in {".mp4", ".m4v"}:
+            if MP4 is None or extension not in {".mp4", ".m4v"}:
                 self._title_cache[relative_path] = ""
                 continue
 
@@ -1187,9 +1187,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
             else:
                 self._title_cache[relative_path] = ""
 
+        # Show either "leyendo..." or the known empty value immediately.
+        for relative_path in self._title_requested:
+            self._refresh_entry_label(relative_path)
+
         if not jobs:
-            for relative_path in self._title_requested:
-                self._refresh_entry_label(relative_path)
             return
 
         worker = PlannerTitleFetchThread(jobs, self)
