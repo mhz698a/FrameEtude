@@ -505,6 +505,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         available_header.addStretch(1)
         self.available_count = QtWidgets.QLabel("0")
         available_header.addWidget(self.available_count)
+        self.copy_available_button = QtWidgets.QPushButton("Copiar lista")
+        self.copy_available_button.clicked.connect(self.copy_available_list)
+        available_header.addWidget(self.copy_available_button)
         available_column.addLayout(available_header)
 
         self.available_list = QtWidgets.QListWidget()
@@ -530,6 +533,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         plan_header.addStretch(1)
         self.plan_summary_label = QtWidgets.QLabel("0 programados · 0 pendientes")
         plan_header.addWidget(self.plan_summary_label)
+        self.copy_plan_button = QtWidgets.QPushButton("Copiar plan")
+        self.copy_plan_button.clicked.connect(self.copy_plan_view)
+        plan_header.addWidget(self.copy_plan_button)
         plan_column.addLayout(plan_header)
 
         self.plan_tree = PlannerTreeWidget()
@@ -1630,14 +1636,60 @@ class YearPlannerDialog(QtWidgets.QDialog):
             )
             group.setText(0, self._day_group_label(display_day, day, paths))
 
+    def copy_available_list(self) -> None:
+        """Copy every currently available entry using its displayed label."""
+        lines = [
+            self.available_list.item(index).text()
+            for index in range(self.available_list.count())
+        ]
+        if not lines:
+            self.status_label.setText(
+                "No hay archivos disponibles para copiar."
+            )
+            return
+
+        QtWidgets.QApplication.clipboard().setText("\n".join(lines))
+        self.status_label.setText(
+            f"Lista de archivos disponibles copiada ({len(lines)} elementos)."
+        )
+
+    def copy_plan_view(self) -> None:
+        """Copy the complete plan grouped exactly as shown in the tree."""
+        lines = [f"Plan de visualización — {self.year}"]
+        item_count = 0
+
+        for group_index in range(self.plan_tree.topLevelItemCount()):
+            group = self.plan_tree.topLevelItem(group_index)
+            lines.append(group.text(0))
+            for child_index in range(group.childCount()):
+                child = group.child(child_index)
+                lines.append(f"  {child.text(0)}")
+                item_count += 1
+
+        if not item_count:
+            self.status_label.setText(
+                "No hay elementos en el plan para copiar."
+            )
+            return
+
+        QtWidgets.QApplication.clipboard().setText("\n".join(lines))
+        self.status_label.setText(
+            f"Plan de visualización copiado ({item_count} elementos)."
+        )
+
     def _update_counts(self) -> None:
-        self.available_count.setText(str(self.available_list.count()))
+        available_count = self.available_list.count()
+        self.available_count.setText(str(available_count))
         pending_count = len(self._pending_paths)
         scheduled_count = sum(
             len(paths) for paths in self._scheduled_paths.values()
         )
         self.plan_summary_label.setText(
             f"{scheduled_count} programados · {pending_count} pendientes"
+        )
+        self.copy_available_button.setEnabled(available_count > 0)
+        self.copy_plan_button.setEnabled(
+            pending_count + scheduled_count > 0
         )
 
     def _update_buttons(self) -> None:
