@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 from pathlib import Path, PurePosixPath
 
@@ -102,41 +101,6 @@ def _stored_text(payload: dict[str, object], key: str) -> str:
     if isinstance(value, (list, tuple)):
         value = value[0] if value else ""
     return str(value).strip()
-
-
-def _collect_mp4_files(
-    master_path: Path,
-    on_error,
-) -> dict[str, Path]:
-    files: dict[str, Path] = {}
-    for current_dir, directory_names, filenames in os.walk(
-        master_path,
-        topdown=True,
-        onerror=on_error,
-        followlinks=False,
-    ):
-        current = Path(current_dir)
-        directory_names[:] = sorted(
-            (
-                name
-                for name in directory_names
-                if not (current / name).is_symlink()
-            ),
-            key=str.casefold,
-        )
-        for filename in filenames:
-            candidate = current / filename
-            if candidate.suffix.lower() not in MP4_METADATA_EXTENSIONS:
-                continue
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            try:
-                relative_path = candidate.relative_to(master_path).as_posix()
-                _resolve_master_file(master_path, relative_path)
-            except Exception:
-                continue
-            files[relative_path] = candidate
-    return files
 
 
 class VirtualFileMetadataApplyThread(QtCore.QThread):
@@ -457,11 +421,11 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
 
 class YearPlannerMetadataSyncThread(QtCore.QThread):
     """
-    Reconcile After of... for the complete annual master folder.
+    Reconcile After of... only for physical files in the current schedule.
 
-    The hidden ownership key lets later saves remove only links managed by
-    the planner, even after FrameEtude has been closed and reopened. Manual
-    edits through the existing metadata editor clear that ownership key.
+    Paths outside the plan are never enumerated or modified. The ownership
+    key identifies values written by the planner while the files remain
+    scheduled; removing a file from the plan leaves its existing metadata intact.
     """
 
     progress = QtCore.pyqtSignal(int, int, str)
@@ -520,7 +484,16 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
             self.completed.emit(report)
             return
 
-        for relative_path in current_links:
+        total = max(1, len(current_links))
+        progress_index = 0
+
+        # Iterate the plan's sequence directly. Do not walk the annual master:
+        # files outside the current plan must remain untouched.
+        for relative_path, desired_after in current_links.items():
+            if self.isInterruptionRequested():
+                break
+
+            progress_index += 1
             if Path(relative_path).suffix.lower() not in MP4_METADATA_EXTENSIONS:
                 report["unsupported"].append(
                     {
@@ -528,69 +501,35 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
                         "reason": "El archivo no es MP4/M4V; no admite este campo.",
                     }
                 )
-
-        walk_errors: list[OSError] = []
-
-        def record_walk_error(error: OSError) -> None:
-            walk_errors.append(error)
-
-        self.progress.emit(
-            0,
-            max(1, len(current_links)),
-            "Buscando archivos MP4/M4V en master...",
-        )
-        files = _collect_mp4_files(master, record_walk_error)
-
-        for relative_path in current_links:
-            if Path(relative_path).suffix.lower() not in MP4_METADATA_EXTENSIONS:
+                self.progress.emit(progress_index, total, relative_path)
                 continue
-            if relative_path not in files:
-                report["missing"].append(
-                    {
-                        "path": relative_path,
-                        "reason": "El MP4/M4V no existe o no es accesible dentro de master.",
-                    }
-                )
 
-        for error in walk_errors:
-            report["failed"].append(
-                {
-                    "path": str(error.filename or master),
-                    "reason": str(error),
-                }
-            )
-
-        total = max(
-            1,
-            len(files)
-            + len(report["unsupported"])
-            + len(report["missing"]),
-        )
-        progress_index = 0
-
-        for item in report["unsupported"] + report["missing"]:
-            progress_index += 1
-            self.progress.emit(progress_index, total, item["path"])
-
-        for relative_path, path in sorted(
-            files.items(), key=lambda item: item[0].casefold()
-        ):
-            progress_index += 1
             try:
-                status, raw_comment = comment_status_from_path(str(path))
-                is_scheduled = relative_path in current_links
+                path = _resolve_master_file(master, relative_path)
+                if not path.is_file():
+                    report["missing"].append(
+                        {
+                            "path": relative_path,
+                            "reason": (
+                                "El MP4/M4V no existe o no es accesible "
+                                "dentro de master."
+                            ),
+                        }
+                    )
+                    self.progress.emit(progress_index, total, relative_path)
+                    continue
 
+                status, raw_comment = comment_status_from_path(str(path))
                 if status == "foreign":
-                    if is_scheduled:
-                        report["blocked"].append(
-                            {
-                                "path": relative_path,
-                                "reason": (
-                                    "El comentario ©cmt contiene datos ajenos "
-                                    "a FrameEtude; se conservó sin modificar."
-                                ),
-                            }
-                        )
+                    report["blocked"].append(
+                        {
+                            "path": relative_path,
+                            "reason": (
+                                "El comentario ©cmt contiene datos ajenos "
+                                "a FrameEtude; se conservó sin modificar."
+                            ),
+                        }
+                    )
                     self.progress.emit(progress_index, total, relative_path)
                     continue
 
@@ -601,32 +540,14 @@ class YearPlannerMetadataSyncThread(QtCore.QThread):
                     == PLANNER_OWNERSHIP_VALUE
                 )
 
-                if is_scheduled:
-                    desired_after = current_links[relative_path]
-                    if (
-                        is_planner_owned
-                        and stored_after == desired_after
-                    ):
-                        report["unchanged"].append({"path": relative_path})
-                        self.progress.emit(progress_index, total, relative_path)
-                        continue
-
+                if is_planner_owned and stored_after == desired_after:
+                    report["unchanged"].append({"path": relative_path})
+                else:
                     save_mp4_updates(
                         str(path),
                         {
                             "after_of_episode": desired_after,
                             PLANNER_OWNERSHIP_KEY: PLANNER_OWNERSHIP_VALUE,
-                        },
-                    )
-                    report["updated"].append({"path": relative_path})
-                elif is_planner_owned:
-                    # This path is no longer scheduled. Clear only links that
-                    # carry the planner ownership key; manual values are intact.
-                    save_mp4_updates(
-                        str(path),
-                        {
-                            "after_of_episode": "",
-                            PLANNER_OWNERSHIP_KEY: "",
                         },
                     )
                     report["updated"].append({"path": relative_path})
