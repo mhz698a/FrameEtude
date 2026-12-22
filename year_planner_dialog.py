@@ -570,6 +570,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
         )
         self.selected_date_label.setMinimumWidth(110)
         date_row.addWidget(self.selected_date_label)
+        self.assignment_date_status = QtWidgets.QLabel()
+        self.assignment_date_status.setMinimumWidth(170)
+        self.assignment_date_status.setStyleSheet("color: #aaaaaa;")
+        date_row.addWidget(self.assignment_date_status)
         self.date_picker_button = QtWidgets.QPushButton("Elegir fecha...")
         self.date_picker_button.clicked.connect(self._select_assignment_date)
         date_row.addWidget(self.date_picker_button)
@@ -628,6 +632,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
         self._update_counts()
         self._update_buttons()
+        self._update_assignment_date_status()
 
     def _load_inventory(self) -> None:
         try:
@@ -958,6 +963,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.selected_date_label.setText(
             self._selected_date.toString("dd MMM yyyy")
         )
+        self._update_assignment_date_status()
 
     def regenerate_base_date(self) -> None:
         """Reassign scheduled groups from a base date with optional skipped days."""
@@ -1452,6 +1458,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
         self._update_counts()
         self._update_buttons()
+        self._update_assignment_date_status()
         self._start_scheduled_duration_fetches()
 
     @staticmethod
@@ -1676,6 +1683,25 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.status_label.setText(
             f"Plan de visualización copiado ({item_count} elementos)."
         )
+
+    def _update_assignment_date_status(self) -> None:
+        """Show whether the selected assignment date already has a plan group."""
+        day = self._selected_date.toString("yyyy-MM-dd")
+        paths = self._scheduled_paths.get(day, [])
+        if day in self._scheduled_paths:
+            self.assignment_date_status.setText(
+                f"Ya está en el plan ({len(paths)} archivos)"
+            )
+            self.assignment_date_status.setStyleSheet(
+                "color: #8fd18f; font-weight: bold;"
+            )
+        else:
+            self.assignment_date_status.setText(
+                "Aún no está en el plan"
+            )
+            self.assignment_date_status.setStyleSheet(
+                "color: #aaaaaa;"
+            )
 
     def _update_counts(self) -> None:
         available_count = self.available_list.count()
