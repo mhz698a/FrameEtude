@@ -1926,6 +1926,17 @@ class FileTableWidget(QtWidgets.QTableWidget):
                             self.edit_current_cell,
                         )
 
+                    if logical_key not in ("audio", "duration", "filename"):
+                        menu.addAction(
+                            "Pegar datos desde esta columna",
+                            lambda r=virtual_row, c=logical_col: self.paste_from_column(r, c),
+                        )
+                        menu.addAction(
+                            "Rellenar esta columna con un dato",
+                            lambda c=logical_col: self.fill_column_from_input(c),
+                        )
+                        menu.addSeparator()
+
                     if logical_key in ("album", "artist"):
                         menu.addSeparator()
                         self._add_season_context_menu(
@@ -1991,14 +2002,19 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 if logical_key not in ("audio", "duration"):
                     menu.addAction("Editar esta celda", self.edit_current_cell)
                     menu.addAction("Pegar datos desde esta celda", self.paste_from_current_cell)
-                    menu.addAction(
-                        "Pegar y Rellenar esta columna",
-                        lambda col=logical_col: self.fill_column_from_clipboard(col),
-                    )
-                    menu.addAction(
-                        "Rellenar esta columna con un valor",
-                        lambda col=logical_col: self.fill_column_from_input(col),
-                    )
+                    if logical_key != "filename":
+                        menu.addAction(
+                            "Pegar datos desde esta columna",
+                            lambda r=index.row(), c=logical_col: self.paste_from_column(r, c),
+                        )
+                        menu.addAction(
+                            "Pegar y Rellenar esta columna",
+                            lambda col=logical_col: self.fill_column_from_clipboard(col),
+                        )
+                        menu.addAction(
+                            "Rellenar esta columna con un dato",
+                            lambda col=logical_col: self.fill_column_from_input(col),
+                        )
                     menu.addAction(
                         "Vaciar esta columna",
                         lambda col=logical_col: self.fill_column_with_voids(col),
