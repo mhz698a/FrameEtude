@@ -23,6 +23,7 @@ from year_planner_storage import (
     save_virtual_files,
 )
 from virtual_file_dialog import VirtualFileDialog
+from year_planner_metadata import VirtualFileMetadataApplyThread
 
 
 VIRTUAL_FILE_ROLE = QtCore.Qt.ItemDataRole.UserRole.value + 1
@@ -122,6 +123,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._folder_cache: dict[str, list[dict[str, Any]]] = {}
         self._virtual_file_records: dict[str, dict[str, Any]] = {}
         self._virtual_file_load_error = ""
+        self._virtual_metadata_apply_thread: VirtualFileMetadataApplyThread | None = None
         self._duration_cache: dict[str, str] = {}
         self._audio_cache: dict[str, str] = {}
         self._audio_threads: list[AudioFetchThread] = []
@@ -1571,6 +1573,153 @@ class FileTableWidget(QtWidgets.QTableWidget):
             ),
         )
 
+    def _start_virtual_metadata_application(
+        self,
+        year: str,
+        master_path: Path,
+        records: list[dict[str, Any]],
+    ) -> None:
+        """Apply reserved metadata to newly matched files in a worker thread."""
+        active = [
+            dict(record)
+            for record in records
+            if record.get("status") == "matched"
+            and record.get("metadata_status", "pending")
+            not in {"applied", "unsupported", "applying"}
+        ]
+        if not active or (
+            self._virtual_metadata_apply_thread is not None
+            and self._virtual_metadata_apply_thread.isRunning()
+        ):
+            return
+
+        try:
+            stored = load_virtual_files(year, master_path=master_path)
+            current_records = [
+                dict(record) for record in stored["virtual_files"]
+            ]
+            active_ids = {str(record.get("id", "")) for record in active}
+            for record in current_records:
+                if str(record.get("id", "")) in active_ids:
+                    record["metadata_status"] = "applying"
+                    record["metadata_error"] = ""
+            save_virtual_files(
+                year,
+                current_records,
+                master_path=master_path,
+            )
+            active = [
+                record for record in current_records
+                if str(record.get("id", "")) in active_ids
+                and record.get("status") == "matched"
+            ]
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Aplicar metadatos de archivos ficticios",
+                f"No se pudo preparar la aplicación de metadatos.\n{error}",
+            )
+            return
+
+        worker = VirtualFileMetadataApplyThread(
+            year,
+            str(master_path),
+            active,
+            self,
+        )
+        worker.progress.connect(self._on_virtual_metadata_apply_progress)
+        worker.completed.connect(self._on_virtual_metadata_apply_completed)
+        worker.finished.connect(
+            lambda current=worker: setattr(
+                self,
+                "_virtual_metadata_apply_thread",
+                None,
+            )
+            if self._virtual_metadata_apply_thread is current
+            else None
+        )
+        self._virtual_metadata_apply_thread = worker
+        worker.start()
+
+    @QtCore.pyqtSlot(int, int, str)
+    def _on_virtual_metadata_apply_progress(
+        self,
+        index: int,
+        total: int,
+        filename: str,
+    ) -> None:
+        if self.progress_bar is not None:
+            self.progress_bar.setMaximum(max(1, total))
+            self.progress_bar.setValue(index)
+        if self.progress_label is not None:
+            self.progress_label.setText(
+                f"Aplicando metadatos reservados ({index}/{total}) "
+                f"{filename}"
+            )
+
+    @QtCore.pyqtSlot(object)
+    def _on_virtual_metadata_apply_completed(self, report: object) -> None:
+        if not isinstance(report, dict):
+            return
+
+        counts = {
+            key: len(report.get(key, []))
+            for key in (
+                "applied", "partial", "blocked", "unsupported", "failed"
+            )
+        }
+        updated_items = (
+            report.get("applied", [])
+            + report.get("partial", [])
+        )
+        for item in updated_items:
+            relative_path = str(item.get("path", "")).replace("\\", "/")
+            if relative_path:
+                absolute_path = Path(self._current_folder)
+                try:
+                    absolute_path = (
+                        find_master_folder(
+                            self._selected_year_full(),
+                            base_root=config.BASE_INTERNAL_ROOT,
+                        ).resolve()
+                        / relative_path
+                    )
+                    self.invalidate_folder(str(absolute_path.parent))
+                except Exception:
+                    pass
+
+        if self._current_folder:
+            current_folder = self._current_folder
+            self.load_folder(current_folder)
+
+        details = [
+            f"Aplicados: {counts['applied']}",
+            f"Parciales: {counts['partial']}",
+            f"Bloqueados por comentarios ajenos: {counts['blocked']}",
+            f"Formato no compatible: {counts['unsupported']}",
+            f"Errores: {counts['failed']}",
+        ]
+        for category in ("partial", "blocked", "unsupported", "failed"):
+            for item in report.get(category, [])[:5]:
+                reason = str(item.get("reason", "")).strip()
+                filename = str(item.get("filename", "")).strip()
+                if reason:
+                    details.append(f"{filename}: {reason}")
+
+        if any(counts.values()):
+            if counts["partial"] or counts["blocked"] or counts["unsupported"] or counts["failed"]:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Resultado de metadatos reservados",
+                    "\n".join(details),
+                )
+            else:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Metadatos reservados aplicados",
+                    "\n".join(details),
+                )
+
     def reconcile_virtual_files_now(self) -> None:
         """Search the complete annual master for exact virtual-file matches."""
         try:
@@ -1583,6 +1732,16 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 year,
                 inventory["files"],
                 master_path=master_path,
+            )
+            stored = load_virtual_files(year, master_path=master_path)
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                [
+                    dict(record)
+                    for record in stored["virtual_files"]
+                    if record.get("status") == "matched"
+                ],
             )
 
             # Remove only the synthetic rows; physical rows and their selection
