@@ -9,10 +9,14 @@ from year_planner_storage import (
     load_year_plan,
     load_virtual_files,
     reconcile_virtual_file_records,
+    save_virtual_files,
     save_year_plan,
     virtual_plan_path,
 )
-from year_planner_metadata import YearPlannerMetadataSyncThread
+from year_planner_metadata import (
+    VirtualFileMetadataApplyThread,
+    YearPlannerMetadataSyncThread,
+)
 
 
 PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole.value
@@ -36,6 +40,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._metadata_sync_progress_dialog = None
         self._metadata_sync_loop = None
         self._metadata_sync_result = None
+        self._virtual_metadata_apply_thread: VirtualFileMetadataApplyThread | None = None
+        self._virtual_metadata_progress_dialog = None
         self._missing_paths: set[str] = set()
         self._plan_load_error = ""
         self._markdown_path = ""
@@ -319,6 +325,167 @@ class YearPlannerDialog(QtWidgets.QDialog):
             "La programación se carga desde el Markdown y puede modificarse aquí."
             f"{reconcile_note}{missing_note}"
         )
+        self._start_virtual_metadata_application(
+            virtual_data["virtual_files"]
+        )
+
+    def _start_virtual_metadata_application(
+        self,
+        records: list[dict[str, object]],
+    ) -> None:
+        """Apply stored metadata to newly associated videos without blocking the dialog."""
+        active = [
+            dict(record)
+            for record in records
+            if record.get("status") == "matched"
+            and record.get("metadata_status", "pending")
+            not in {"applied", "unsupported", "applying"}
+        ]
+        if not active or (
+            self._virtual_metadata_apply_thread is not None
+            and self._virtual_metadata_apply_thread.isRunning()
+        ):
+            return
+
+        try:
+            stored = load_virtual_files(
+                self.year,
+                master_path=self.master_path,
+            )
+            current_records = [
+                dict(record) for record in stored["virtual_files"]
+            ]
+            active_ids = {str(record.get("id", "")) for record in active}
+            for record in current_records:
+                if str(record.get("id", "")) in active_ids:
+                    record["metadata_status"] = "applying"
+                    record["metadata_error"] = ""
+            save_virtual_files(
+                self.year,
+                current_records,
+                master_path=self.master_path,
+            )
+            active = [
+                record for record in current_records
+                if str(record.get("id", "")) in active_ids
+                and record.get("status") == "matched"
+            ]
+        except Exception as error:
+            self.status_label.setText(
+                f"{self.status_label.text()}\n"
+                "No se pudo preparar la aplicación de metadatos: "
+                f"{error}"
+            )
+            return
+
+        worker = VirtualFileMetadataApplyThread(
+            self.year,
+            self.master_path,
+            active,
+            self,
+        )
+        progress = QtWidgets.QProgressDialog(
+            "Aplicando metadatos reservados a videos asociados...",
+            "",
+            0,
+            max(1, len(active)),
+            self,
+        )
+        progress.setWindowTitle("Archivos ficticios")
+        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        progress.setCancelButton(None)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+
+        worker.progress.connect(self._on_virtual_metadata_apply_progress)
+        worker.completed.connect(self._on_virtual_metadata_apply_completed)
+        worker.finished.connect(
+            lambda current=worker: setattr(
+                self,
+                "_virtual_metadata_apply_thread",
+                None,
+            )
+            if self._virtual_metadata_apply_thread is current
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._virtual_metadata_apply_thread = worker
+        self._virtual_metadata_progress_dialog = progress
+        worker.start()
+        progress.show()
+
+    @QtCore.pyqtSlot(int, int, str)
+    def _on_virtual_metadata_apply_progress(
+        self,
+        index: int,
+        total: int,
+        filename: str,
+    ) -> None:
+        progress = self._virtual_metadata_progress_dialog
+        if progress is None:
+            return
+        progress.setRange(0, max(1, total))
+        progress.setValue(index)
+        progress.setLabelText(
+            f"Aplicando metadatos ({index}/{total})\n{filename}"
+        )
+
+    @QtCore.pyqtSlot(object)
+    def _on_virtual_metadata_apply_completed(self, report: object) -> None:
+        progress = self._virtual_metadata_progress_dialog
+        if progress is not None:
+            progress.close()
+            progress.deleteLater()
+            self._virtual_metadata_progress_dialog = None
+
+        if not isinstance(report, dict):
+            self.status_label.setText(
+                f"{self.status_label.text()}\n"
+                "La aplicación de metadatos no devolvió un resultado."
+            )
+            return
+
+        counts = {
+            key: len(report.get(key, []))
+            for key in (
+                "applied", "partial", "blocked", "unsupported", "failed"
+            )
+        }
+        refreshed = report.get("applied", []) + report.get("partial", [])
+        table = getattr(self.parent(), "file_table", None)
+        if table is not None:
+            for item in refreshed:
+                relative_path = str(item.get("path", "")).replace("\\", "/")
+                if relative_path:
+                    table.invalidate_folder(
+                        str((Path(self.master_path) / relative_path).parent)
+                    )
+            current_folder = table.current_folder_path()
+            if current_folder:
+                table.load_folder(current_folder)
+
+        summary = (
+            f"Metadatos de fichas ficticias: {counts['applied']} aplicados, "
+            f"{counts['partial']} parciales, {counts['blocked']} bloqueados, "
+            f"{counts['unsupported']} no compatibles, "
+            f"{counts['failed']} errores."
+        )
+        self.status_label.setText(f"{self.status_label.text()}\n{summary}")
+
+        issues = []
+        for category in ("partial", "blocked", "unsupported", "failed"):
+            for item in report.get(category, [])[:6]:
+                filename = str(item.get("filename", ""))
+                reason = str(item.get("reason", ""))
+                if reason:
+                    issues.append(f"{filename}: {reason}")
+        if issues:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Aplicación parcial de metadatos",
+                summary + "\n\n" + "\n".join(issues),
+            )
 
     def _entry_label(self, relative_path: str) -> str:
         entry = self._entries[relative_path]
