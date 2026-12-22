@@ -81,14 +81,14 @@ class VirtualFileDialog(QtWidgets.QDialog):
 
         self.add_date_button = QtWidgets.QPushButton("Añadir fecha")
         self.add_date_button.setToolTip(
-            "Añadir la fecha actual (yyyy-mm-dd) y asegurar la extensión .mp4."
+            "Elegir una fecha en el calendario y añadirla como yyyy-mm-dd."
         )
         self.add_date_button.clicked.connect(
-            self._append_current_date_to_filename
+            self._select_date_and_append
         )
         filename_row.addWidget(self.add_date_button)
 
-        identity_form.addRow("Nombre de archivo:", filename_row)
+        identity_form.addRow("Nombre de archivo *:", filename_row)
 
         self.folder_edit = QtWidgets.QLineEdit(relative_folder)
         self.folder_edit.setPlaceholderText(
@@ -153,32 +153,76 @@ class VirtualFileDialog(QtWidgets.QDialog):
         self.filename_edit.setFocus()
         self.filename_edit.setCursorPosition(len(self.last_filename_base))
 
-    def _append_current_date_to_filename(self) -> None:
-        """Append today's ISO date and ensure a single .mp4 suffix."""
+    def _select_date_and_append(self) -> None:
+        """Open a calendar picker and append its selected date to the filename."""
+        if not self.filename_edit.text().strip():
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Añadir fecha",
+                "El nombre de archivo es obligatorio. Escribe un nombre antes de añadir la fecha.",
+            )
+            self.filename_edit.setFocus()
+            return
+
+        picker = QtWidgets.QDialog(self)
+        picker.setWindowTitle("Seleccionar fecha")
+        picker.setModal(True)
+        layout = QtWidgets.QVBoxLayout(picker)
+
+        calendar = QtWidgets.QCalendarWidget(picker)
+        calendar.setGridVisible(True)
+        calendar.setSelectedDate(QtCore.QDate.currentDate())
+        calendar.activated.connect(picker.accept)
+        layout.addWidget(calendar)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        today_button = buttons.addButton(
+            "Hoy",
+            QtWidgets.QDialogButtonBox.ButtonRole.ActionRole,
+        )
+        today_button.clicked.connect(
+            lambda: calendar.setSelectedDate(QtCore.QDate.currentDate())
+        )
+        buttons.accepted.connect(picker.accept)
+        buttons.rejected.connect(picker.reject)
+        layout.addWidget(buttons)
+
+        if picker.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        self._append_date_to_filename(calendar.selectedDate())
+
+    def _append_date_to_filename(self, selected_date: QtCore.QDate) -> None:
+        """Append the selected ISO date and ensure a single .mp4 suffix."""
+        if not selected_date.isValid():
+            return
+
         filename = self.filename_edit.text().strip()
         if not filename:
             QtWidgets.QMessageBox.warning(
                 self,
                 "Añadir fecha",
-                "Escribe primero un nombre de archivo.",
+                "El nombre de archivo es obligatorio.",
             )
             self.filename_edit.setFocus()
             return
 
-        extension = ""
         if filename.casefold().endswith(".mp4"):
-            filename, extension = filename[:-4], filename[-4:]
+            stem, extension = filename[:-4].rstrip(), filename[-4:]
         else:
-            extension = ".mp4"
+            stem, extension = filename.rstrip(), ".mp4"
 
-        current_date = QtCore.QDate.currentDate().toString("yyyy-MM-dd")
-        base = filename.rstrip()
-        if not base.endswith(current_date):
-            base = f"{base} {current_date}".strip()
+        selected_text = selected_date.toString("yyyy-MM-dd")
+        if not stem.endswith(selected_text):
+            stem = f"{stem} {selected_text}".strip()
 
-        self.filename_edit.setText(f"{base}{extension}")
+        final_name = f"{stem}{extension}"
+        self.filename_edit.setText(final_name)
         self.filename_edit.setFocus()
-        self.filename_edit.setCursorPosition(len(self.filename_edit.text()))
+        self.filename_edit.setCursorPosition(len(final_name))
 
     def virtual_file_record(self) -> VirtualFileRecord:
         if self._record is None:
@@ -186,6 +230,15 @@ class VirtualFileDialog(QtWidgets.QDialog):
         return dict(self._record)
 
     def accept(self) -> None:
+        if not self.filename_edit.text().strip():
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Archivo ficticio inválido",
+                "El nombre de archivo es obligatorio.",
+            )
+            self.filename_edit.setFocus()
+            return
+
         metadata = {
             key: edit.text().strip()
             for key, edit in self._metadata_edits.items()
