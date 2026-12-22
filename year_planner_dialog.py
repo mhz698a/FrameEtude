@@ -361,10 +361,19 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 border-radius: 4px;
                 padding: 4px;
             }
-            QListWidget::item, QTreeWidget::item { padding: 5px; }
+            QListWidget::item, QTreeWidget::item {
+                padding: 5px 6px;
+            }
             QListWidget::item:selected, QTreeWidget::item:selected {
                 background: #245a91;
                 color: #ffffff;
+            }
+            QTreeWidget::item {
+                border: 1px solid transparent;
+            }
+            QTreeWidget::item:selected:focus {
+                border: 1px solid #ffffff;
+                border-radius: 5px;
             }
             QTreeWidget::branch { background: #171717; }
             QPushButton, QDateEdit {
