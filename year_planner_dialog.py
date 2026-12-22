@@ -339,7 +339,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             for record in records
             if record.get("status") == "matched"
             and record.get("metadata_status", "pending")
-            not in {"applied", "unsupported", "applying"}
+            not in {"applied", "unsupported"}
         ]
         if not active or (
             self._virtual_metadata_apply_thread is not None
