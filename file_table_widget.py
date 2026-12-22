@@ -1489,34 +1489,60 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
         return year, master_path, relative_folder
 
-    def _last_video_filename_base(self, folder_path: str) -> str:
-        """Return the stem of the last video using the table's natural sort."""
+    def _last_video_filename_base(
+        self,
+        folder_path: str,
+        relative_folder: str = "",
+        virtual_records: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Return the last real or virtual video name using the table's natural sort."""
         allowed_extensions = {
             ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".flv"
         }
+        filenames: list[str] = []
         try:
             with os.scandir(folder_path) as scan:
-                entries = [
-                    entry
+                filenames.extend(
+                    entry.name
                     for entry in scan
                     if entry.is_file()
                     and os.path.splitext(entry.name)[1].lower()
                     in allowed_extensions
-                ]
+                )
         except OSError:
-            return ""
+            pass
 
-        if not entries:
+        current_relative = str(relative_folder or "").replace("\\", "/").strip("/")
+        for record in virtual_records or []:
+            record_relative = (
+                str(record.get("relative_folder", "") or "")
+                .replace("\\", "/")
+                .strip("/")
+            )
+            if record_relative.casefold() != current_relative.casefold():
+                continue
+
+            filename = str(record.get("filename", "") or "").strip()
+            if os.path.splitext(filename)[1].lower() in allowed_extensions:
+                filenames.append(filename)
+
+        if not filenames:
             return ""
 
         sort_key = windows_sort_key()
-        entries.sort(key=lambda entry: sort_key(entry.name))
-        return Path(entries[-1].name).stem
+        filenames.sort(key=sort_key)
+        return Path(filenames[-1]).stem
 
     def create_virtual_file(self) -> None:
         """Create a pending virtual file from the current table folder."""
         try:
             year, master_path, relative_folder = self._virtual_file_context()
+            virtual_records = list(
+                load_virtual_files(
+                    year,
+                    master_path=master_path,
+                )["virtual_files"]
+            )
         except Exception as error:
             QtWidgets.QMessageBox.warning(
                 self,
@@ -1529,7 +1555,9 @@ class FileTableWidget(QtWidgets.QTableWidget):
             year,
             relative_folder=relative_folder,
             last_filename_base=self._last_video_filename_base(
-                self._current_folder
+                self._current_folder,
+                relative_folder,
+                virtual_records,
             ),
             parent=self,
         )
