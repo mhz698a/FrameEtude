@@ -627,6 +627,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._missing_paths: set[str] = set()
         self._plan_load_error = ""
         self._markdown_path = ""
+        self._text_plan_path: Path | None = None
         self._dirty = False
         numeric_year = int(self.year)
         today = QtCore.QDate.currentDate()
@@ -2186,7 +2187,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         return date_text
 
     def _default_text_plan_path(self) -> Path:
-        """Return the companion TXT path beside The_Year_{year}.md."""
+        """Return the current export path or its default beside The_Year.md."""
+        if self._text_plan_path is not None:
+            return self._text_plan_path
         if self._markdown_path:
             markdown_path = Path(self._markdown_path)
             return markdown_path.with_name(
@@ -2241,9 +2244,12 @@ class YearPlannerDialog(QtWidgets.QDialog):
                     f"del día {day}. No se sobrescribió el archivo."
                 )
 
-            manual_text = "\n".join(lines[range_index + 1:video_index]).rstrip()
-            if manual_text == "    (Añade aquí tus rangos de tiempo)":
-                manual_text = ""
+            manual_lines = [
+                value
+                for value in lines[range_index + 1:video_index]
+                if value != "    (Añade aquí tus rangos de tiempo)"
+            ]
+            manual_text = "\n".join(manual_lines).rstrip()
             preserved[day] = manual_text
 
         return preserved
@@ -2492,6 +2498,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             self._wait_for_title_fetches()
             content = self._build_text_plan(manual_ranges)
             self._write_text_plan(path, content)
+            self._text_plan_path = path.expanduser().resolve()
         except (OSError, UnicodeError, ValueError) as error:
             QtWidgets.QMessageBox.warning(
                 self,
