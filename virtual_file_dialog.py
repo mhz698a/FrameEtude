@@ -7,6 +7,7 @@ from year_planner_storage import VirtualFileRecord, new_virtual_file_record
 
 VIRTUAL_METADATA_FIELDS = (
     ("title", "Title"),
+    ("duration", "Duración estimada (HH:MM:SS)"),
     ("album", "Album"),
     ("artist", "Artist"),
     ("track", "Track"),
