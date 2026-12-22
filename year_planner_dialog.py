@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 from PyQt6 import QtCore, QtGui, QtWidgets
@@ -28,6 +30,9 @@ PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole.value
 KIND_ROLE = PATH_ROLE + 1
 DATE_ROLE = PATH_ROLE + 2
 AVAILABLE_FILES_MIME = "application/x-frameetude-planner-available-files"
+TEXT_EXPORT_FORMAT_MARKER = "FORMATO: FRAMEETUDE_YEAR_PLAN_V1"
+TEXT_EXPORT_RANGES_HEADER = "RANGOS DE TIEMPO (edición manual)"
+TEXT_EXPORT_VIDEOS_HEADER = "VIDEOS PROGRAMADOS (generado automáticamente)"
 
 
 class PlannerTitleFetchThread(QtCore.QThread):
@@ -740,6 +745,19 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.copy_plan_button = QtWidgets.QPushButton("Copiar plan")
         self.copy_plan_button.clicked.connect(self.copy_plan_view)
         plan_header.addWidget(self.copy_plan_button)
+
+        self.export_plan_button = QtWidgets.QPushButton("Exportar TXT")
+        self.export_plan_menu = QtWidgets.QMenu(self.export_plan_button)
+        copy_export_action = self.export_plan_menu.addAction(
+            "Copiar texto plano"
+        )
+        copy_export_action.triggered.connect(self.copy_text_plan)
+        save_export_action = self.export_plan_menu.addAction(
+            "Guardar archivo TXT..."
+        )
+        save_export_action.triggered.connect(self.save_text_plan)
+        self.export_plan_button.setMenu(self.export_plan_menu)
+        plan_header.addWidget(self.export_plan_button)
         plan_column.addLayout(plan_header)
 
         self.plan_tree = PlannerTreeWidget()
@@ -868,6 +886,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             self.status_label.setText(str(error))
             self.available_list.setEnabled(False)
             self.save_button.setEnabled(False)
+            self.export_plan_button.setEnabled(False)
             self._update_buttons()
             return
 
@@ -939,6 +958,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 self.unassign_button,
                 self.remove_button,
                 self.save_button,
+                self.export_plan_button,
             ):
                 control.setEnabled(False)
             self.status_label.setText(
@@ -2139,6 +2159,314 @@ class YearPlannerDialog(QtWidgets.QDialog):
         QtWidgets.QApplication.clipboard().setText("\n".join(lines))
         self.status_label.setText(
             f"Plan de visualización copiado ({item_count} elementos)."
+        )
+
+    @staticmethod
+    def _parse_export_day_header(line: str) -> str:
+        """Return the ISO date from a generated Spanish weekday heading."""
+        weekday, separator, date_text = str(line or "").strip().partition(" | ")
+        if not separator or not date_text:
+            return ""
+
+        weekdays = {
+            "LUNES",
+            "MARTES",
+            "MIÉRCOLES",
+            "JUEVES",
+            "VIERNES",
+            "SÁBADO",
+            "DOMINGO",
+        }
+        if weekday not in weekdays:
+            return ""
+
+        date_value = QtCore.QDate.fromString(date_text, "yyyy-MM-dd")
+        if not date_value.isValid() or date_value.toString("yyyy-MM-dd") != date_text:
+            return ""
+        return date_text
+
+    def _default_text_plan_path(self) -> Path:
+        """Return the companion TXT path beside The_Year_{year}.md."""
+        if self._markdown_path:
+            markdown_path = Path(self._markdown_path)
+            return markdown_path.with_name(
+                f"The_Year_{self.year}_plan.txt"
+            )
+        return Path(self.master_path) / f"The_Year_{self.year}_plan.txt"
+
+    def _load_manual_time_ranges(self, path: Path) -> dict[str, str]:
+        """
+        Read manual range sections from a previous FrameEtude text export.
+
+        Refuse to replace unrelated or malformed text files so user notes are
+        never silently discarded.
+        """
+        if not path.is_file():
+            return {}
+
+        existing_text = path.read_text(encoding="utf-8-sig")
+        if not existing_text.strip():
+            return {}
+        if TEXT_EXPORT_FORMAT_MARKER not in existing_text.splitlines():
+            raise ValueError(
+                "El archivo de destino ya contiene texto, pero no parece una "
+                "exportación de FrameEtude. No se sobrescribió para proteger "
+                "sus anotaciones."
+            )
+
+        lines = existing_text.splitlines()
+        preserved: dict[str, str] = {}
+        for index, line in enumerate(lines):
+            day = self._parse_export_day_header(line)
+            if not day:
+                continue
+
+            range_index = -1
+            video_index = -1
+            for cursor in range(index + 1, len(lines)):
+                if self._parse_export_day_header(lines[cursor]):
+                    break
+                if lines[cursor] == TEXT_EXPORT_RANGES_HEADER:
+                    range_index = cursor
+                elif (
+                    lines[cursor] == TEXT_EXPORT_VIDEOS_HEADER
+                    and range_index >= 0
+                ):
+                    video_index = cursor
+                    break
+
+            if range_index < 0 or video_index < 0:
+                raise ValueError(
+                    "No se pudo reconocer la sección de rangos de tiempo "
+                    f"del día {day}. No se sobrescribió el archivo."
+                )
+
+            manual_text = "\n".join(lines[range_index + 1:video_index]).rstrip()
+            if manual_text == "    (Añade aquí tus rangos de tiempo)":
+                manual_text = ""
+            preserved[day] = manual_text
+
+        return preserved
+
+    @staticmethod
+    def _clean_export_value(value: object) -> str:
+        return str(value or "").replace("\r", " ").replace("\n", " ").strip()
+
+    def _export_file_lines(
+        self,
+        relative_path: str,
+        index: int,
+    ) -> list[str]:
+        """Build the plain-text lines for one planned or pending file."""
+        entry = self._entries.get(relative_path, {})
+        filename = self._clean_export_value(
+            entry.get("filename", Path(relative_path).name)
+        ) or Path(relative_path).name
+        source_folder = self._clean_export_value(
+            entry.get("source_folder", "")
+        )
+        marker = ""
+        title = ""
+
+        if relative_path in self._virtual_plan_paths:
+            record = self._virtual_records.get(relative_path, {})
+            marker = (
+                "[FICTICIO · CONFLICTO] "
+                if record.get("status") == "conflict"
+                else "[FICTICIO] "
+            )
+            metadata = record.get("metadata", {})
+            if isinstance(metadata, dict):
+                title = self._clean_export_value(metadata.get("title", ""))
+        elif relative_path in self._missing_paths:
+            marker = "[FUERA DEL INVENTARIO] "
+            title = "(no disponible)"
+        else:
+            title = self._clean_export_value(
+                self._title_cache.get(relative_path, "")
+            )
+            if not title:
+                title = (
+                    "(lectura pendiente)"
+                    if relative_path in self._title_requested
+                    else "(sin valor)"
+                )
+
+        result = [
+            f"    {index:02d}. {marker}{filename}",
+            f"        TITLE: {title or '(sin valor)'}",
+        ]
+        if source_folder and source_folder not in {".", "master"}:
+            result.append(f"        CARPETA: {source_folder}")
+        return result
+
+    def _build_text_plan(self, manual_ranges: dict[str, str]) -> str:
+        """Render the current planner as a readable TXT working document."""
+        weekday_names = {
+            1: "LUNES",
+            2: "MARTES",
+            3: "MIÉRCOLES",
+            4: "JUEVES",
+            5: "VIERNES",
+            6: "SÁBADO",
+            7: "DOMINGO",
+        }
+        days = set(self._scheduled_paths)
+        days.update(
+            day
+            for day, manual_text in manual_ranges.items()
+            if manual_text.strip()
+        )
+
+        lines = [
+            "=" * 68,
+            f"THE YEAR {self.year}",
+            "PLAN ANUAL DE VIDEOS",
+            TEXT_EXPORT_FORMAT_MARKER,
+            "=" * 68,
+            "",
+            "Los rangos de tiempo son anotaciones manuales.",
+            "Los videos programados se regeneran desde FrameEtude.",
+            "Al volver a exportar, los rangos manuales se conservan por fecha.",
+            "",
+        ]
+
+        for day in sorted(days):
+            date_value = QtCore.QDate.fromString(day, "yyyy-MM-dd")
+            weekday = (
+                weekday_names.get(date_value.dayOfWeek(), "DÍA")
+                if date_value.isValid()
+                else "DÍA"
+            )
+            lines.extend([
+                "-" * 68,
+                f"{weekday} | {day}",
+                "-" * 68,
+                TEXT_EXPORT_RANGES_HEADER,
+            ])
+
+            saved_ranges = manual_ranges.get(day, "").rstrip()
+            if saved_ranges:
+                lines.extend(saved_ranges.splitlines())
+            else:
+                lines.append("    (Añade aquí tus rangos de tiempo)")
+
+            lines.extend([
+                "",
+                TEXT_EXPORT_VIDEOS_HEADER,
+            ])
+            paths = self._scheduled_paths.get(day, [])
+            if paths:
+                for order, relative_path in enumerate(paths, start=1):
+                    lines.extend(
+                        self._export_file_lines(relative_path, order)
+                    )
+                    if order < len(paths):
+                        lines.append("")
+            else:
+                lines.append("    (Sin videos programados)")
+            lines.append("")
+
+        lines.extend([
+            "-" * 68,
+            "ARCHIVOS PENDIENTES DE FECHA",
+            "-" * 68,
+        ])
+        if self._pending_paths:
+            for order, relative_path in enumerate(
+                self._pending_paths,
+                start=1,
+            ):
+                lines.extend(
+                    self._export_file_lines(relative_path, order)
+                )
+                if order < len(self._pending_paths):
+                    lines.append("")
+        else:
+            lines.append("    (Ninguno)")
+
+        lines.extend([
+            "",
+            "=" * 68,
+            "FIN DEL PLAN",
+            "=" * 68,
+            "",
+        ])
+        return "\n".join(lines)
+
+    def _write_text_plan(self, path: Path, content: str) -> None:
+        """Atomically write the exported text without risking a partial file."""
+        path = path.expanduser().resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                dir=path.parent,
+                delete=False,
+            ) as stream:
+                temporary_path = Path(stream.name)
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary_path, path)
+            temporary_path = None
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def copy_text_plan(self) -> None:
+        """Copy the export while retaining manual ranges from its companion TXT."""
+        target_path = self._default_text_plan_path()
+        try:
+            manual_ranges = self._load_manual_time_ranges(target_path)
+            content = self._build_text_plan(manual_ranges)
+        except (OSError, UnicodeError, ValueError) as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Exportar plan",
+                str(error),
+            )
+            return
+
+        QtWidgets.QApplication.clipboard().setText(content)
+        self.status_label.setText(
+            f"Plan de {self.year} copiado como texto plano."
+        )
+
+    def save_text_plan(self) -> None:
+        """Save the export and merge previously entered manual time ranges."""
+        target_path, _selected_filter = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Guardar plan anual como texto",
+            str(self._default_text_plan_path()),
+            "Archivos de texto (*.txt);;Todos los archivos (*.*)",
+        )
+        if not target_path:
+            return
+
+        path = Path(target_path)
+        try:
+            manual_ranges = self._load_manual_time_ranges(path)
+            content = self._build_text_plan(manual_ranges)
+            self._write_text_plan(path, content)
+        except (OSError, UnicodeError, ValueError) as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "No se pudo exportar el plan",
+                str(error),
+            )
+            return
+
+        self.status_label.setText(
+            f"Plan de {self.year} exportado: {path}"
         )
 
     def _update_assignment_date_status(self) -> None:
