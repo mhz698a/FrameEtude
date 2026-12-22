@@ -348,6 +348,14 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.assign_button.clicked.connect(self.assign_selected_to_date)
         plan_column.addWidget(self.assign_button)
 
+        self.regenerate_base_date_button = QtWidgets.QPushButton(
+            "Regenerar fecha base"
+        )
+        self.regenerate_base_date_button.clicked.connect(
+            self.regenerate_base_date
+        )
+        plan_column.addWidget(self.regenerate_base_date_button)
+
         order_row = QtWidgets.QHBoxLayout()
         self.move_up_button = QtWidgets.QPushButton("↑ Subir")
         self.move_up_button.clicked.connect(lambda: self.move_selected(-1))
@@ -464,6 +472,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 self.date_picker_button,
                 self.add_button,
                 self.assign_button,
+                self.regenerate_base_date_button,
                 self.move_up_button,
                 self.move_down_button,
                 self.unassign_button,
@@ -703,6 +712,85 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._selected_date = dialog.calendar.selectedDate()
         self.selected_date_label.setText(
             self._selected_date.toString("dd MMM yyyy")
+        )
+
+    def regenerate_base_date(self) -> None:
+        """Reassign scheduled date groups consecutively from a chosen start date."""
+        existing_days = sorted(self._scheduled_paths)
+        if not existing_days:
+            return
+
+        dialog = PlannerDateDialog(self._selected_date, self)
+        dialog.setWindowTitle("Regenerar fecha base")
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        start_date = dialog.calendar.selectedDate()
+        if not start_date.isValid():
+            return
+
+        new_schedule: dict[str, list[str]] = {}
+        generated_dates: list[QtCore.QDate] = []
+        for offset, old_day in enumerate(existing_days):
+            new_date = start_date.addDays(offset)
+            if not new_date.isValid():
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Fecha fuera de rango",
+                    "No hay suficientes fechas disponibles a partir de la "
+                    "fecha inicial elegida para regenerar todos los grupos.",
+                )
+                return
+            generated_dates.append(new_date)
+            new_schedule[new_date.toString("yyyy-MM-dd")] = list(
+                self._scheduled_paths[old_day]
+            )
+
+        total_items = sum(
+            len(paths) for paths in self._scheduled_paths.values()
+        )
+        first_day = generated_dates[0].toString("dd MMM yyyy")
+        last_day = generated_dates[-1].toString("dd MMM yyyy")
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Regenerar fecha base",
+            (
+                f"Se reasignarán las fechas de {len(existing_days)} grupos "
+                f"({total_items} elementos), respetando el orden actual. "
+                "Cada grupo conservará sus elementos y su orden, y recibirá "
+                f"un día consecutivo desde {first_day} hasta {last_day}.\n\n"
+                "Los elementos pendientes no cambiarán.\n\n"
+                "¿Continuar?"
+            ),
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+
+        selected_paths = [
+            relative_path
+            for relative_path, _kind, _day in self._selected_plan_files()
+        ]
+        self._selected_date = start_date
+        self.selected_date_label.setText(
+            self._selected_date.toString("dd MMM yyyy")
+        )
+
+        if new_schedule == self._scheduled_paths:
+            self.status_label.setText(
+                "Las fechas ya coincidían con la secuencia generada."
+            )
+            return
+
+        self._scheduled_paths = new_schedule
+        self._dirty = True
+        self._rebuild_views(selected_paths)
+        self.status_label.setText(
+            f"Fechas regeneradas desde {first_day}: "
+            f"{len(existing_days)} grupos y {total_items} elementos. "
+            "Guarda el plan para conservar los cambios."
         )
 
     def assign_selected_to_date(self) -> None:
@@ -1282,6 +1370,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.assign_button.setEnabled(can_assign)
         self.unassign_button.setEnabled(can_unassign)
         self.remove_button.setEnabled(bool(selected))
+        self.regenerate_base_date_button.setEnabled(
+            bool(self._scheduled_paths)
+        )
 
         can_reorder = (
             len(selected) == 1
