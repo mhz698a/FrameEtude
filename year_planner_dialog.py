@@ -1013,8 +1013,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
             item.setData(0, PATH_ROLE, relative_path)
             item.setData(0, KIND_ROLE, "pending")
             item.setFlags(
-                (item.flags() | QtCore.Qt.ItemFlag.ItemIsDragEnabled)
-                & ~QtCore.Qt.ItemFlag.ItemIsDropEnabled
+                item.flags()
+                | QtCore.Qt.ItemFlag.ItemIsDragEnabled
+                | QtCore.Qt.ItemFlag.ItemIsDropEnabled
             )
             item.setToolTip(0, relative_path)
             self._style_virtual_item(item, relative_path)
@@ -1047,8 +1048,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 item.setData(0, PATH_ROLE, relative_path)
                 item.setData(0, KIND_ROLE, "scheduled")
                 item.setFlags(
-                    (item.flags() | QtCore.Qt.ItemFlag.ItemIsDragEnabled)
-                    & ~QtCore.Qt.ItemFlag.ItemIsDropEnabled
+                    item.flags()
+                    | QtCore.Qt.ItemFlag.ItemIsDragEnabled
+                    | QtCore.Qt.ItemFlag.ItemIsDropEnabled
                 )
                 item.setData(0, DATE_ROLE, day)
                 item.setToolTip(0, f"{day}\n{relative_path}")
