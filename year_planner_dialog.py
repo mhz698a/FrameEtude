@@ -177,6 +177,135 @@ class PlannerDateDialog(QtWidgets.QDialog):
         self.calendar.setCurrentPage(today.year(), today.month())
 
 
+class PlannerDateRegenerationDialog(PlannerDateDialog):
+    """Choose the base date and optional weekday or holiday exclusions."""
+
+    WEEKDAYS = (
+        (1, "Lunes"),
+        (2, "Martes"),
+        (3, "Miércoles"),
+        (4, "Jueves"),
+        (5, "Viernes"),
+        (6, "Sábado"),
+        (7, "Domingo"),
+    )
+
+    def __init__(self, selected_date: QtCore.QDate, parent=None):
+        super().__init__(selected_date, parent)
+        self.setWindowTitle("Regenerar fecha base")
+        self.setMinimumWidth(460)
+
+        exclusions = QtWidgets.QGroupBox("Saltar fechas durante la regeneración")
+        exclusions_layout = QtWidgets.QVBoxLayout(exclusions)
+
+        self.exclusion_mode_combo = QtWidgets.QComboBox()
+        self.exclusion_mode_combo.addItem("Sin saltos", "none")
+        self.exclusion_mode_combo.addItem(
+            "Saltar días de la semana", "weekdays"
+        )
+        self.exclusion_mode_combo.addItem(
+            "Saltar fechas personalizadas (festivos)", "dates"
+        )
+        exclusions_layout.addWidget(self.exclusion_mode_combo)
+
+        self.exclusion_stack = QtWidgets.QStackedWidget()
+        self.exclusion_stack.addWidget(
+            QtWidgets.QLabel(
+                "Se asignarán días consecutivos a los grupos del plan."
+            )
+        )
+
+        weekdays_page = QtWidgets.QWidget()
+        weekdays_layout = QtWidgets.QGridLayout(weekdays_page)
+        self.weekday_checks: dict[int, QtWidgets.QCheckBox] = {}
+        for index, (weekday, label) in enumerate(self.WEEKDAYS):
+            check = QtWidgets.QCheckBox(label)
+            self.weekday_checks[weekday] = check
+            weekdays_layout.addWidget(check, index // 3, index % 3)
+        self.exclusion_stack.addWidget(weekdays_page)
+
+        custom_dates_page = QtWidgets.QWidget()
+        custom_layout = QtWidgets.QVBoxLayout(custom_dates_page)
+        self.custom_dates_list = QtWidgets.QListWidget()
+        self.custom_dates_list.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        custom_layout.addWidget(self.custom_dates_list)
+
+        custom_buttons = QtWidgets.QHBoxLayout()
+        add_date_button = QtWidgets.QPushButton("Añadir festivo...")
+        add_date_button.clicked.connect(self._add_custom_date)
+        custom_buttons.addWidget(add_date_button)
+        remove_date_button = QtWidgets.QPushButton("Quitar fecha")
+        remove_date_button.clicked.connect(self._remove_custom_dates)
+        custom_buttons.addWidget(remove_date_button)
+        custom_layout.addLayout(custom_buttons)
+        self.exclusion_stack.addWidget(custom_dates_page)
+
+        exclusions_layout.addWidget(self.exclusion_stack)
+        self.layout().insertWidget(2, exclusions)
+        self.exclusion_mode_combo.currentIndexChanged.connect(
+            self.exclusion_stack.setCurrentIndex
+        )
+
+    def _add_custom_date(self) -> None:
+        dialog = PlannerDateDialog(self.calendar.selectedDate(), self)
+        dialog.setWindowTitle("Seleccionar fecha festiva")
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        date = dialog.calendar.selectedDate()
+        if not date.isValid():
+            return
+
+        iso_date = date.toString("yyyy-MM-dd")
+        for index in range(self.custom_dates_list.count()):
+            if self.custom_dates_list.item(index).data(
+                QtCore.Qt.ItemDataRole.UserRole
+            ) == iso_date:
+                return
+
+        item = QtWidgets.QListWidgetItem(
+            date.toString("dddd, d MMM yyyy")
+        )
+        item.setData(QtCore.Qt.ItemDataRole.UserRole, iso_date)
+        self.custom_dates_list.addItem(item)
+
+        ordered = sorted(
+            (
+                self.custom_dates_list.takeItem(0)
+                for _ in range(self.custom_dates_list.count())
+            ),
+            key=lambda entry: str(
+                entry.data(QtCore.Qt.ItemDataRole.UserRole)
+            ),
+        )
+        self.custom_dates_list.addItems(ordered)
+
+    def _remove_custom_dates(self) -> None:
+        for item in self.custom_dates_list.selectedItems():
+            self.custom_dates_list.takeItem(
+                self.custom_dates_list.row(item)
+            )
+
+    def exclusion_settings(self) -> tuple[str, set[int], set[str]]:
+        mode = str(self.exclusion_mode_combo.currentData() or "none")
+        weekdays = {
+            day
+            for day, check in self.weekday_checks.items()
+            if check.isChecked()
+        }
+        custom_dates = {
+            str(
+                self.custom_dates_list.item(index).data(
+                    QtCore.Qt.ItemDataRole.UserRole
+                )
+            )
+            for index in range(self.custom_dates_list.count())
+        }
+        return mode, weekdays, custom_dates
+
+
 class YearPlannerDialog(QtWidgets.QDialog):
     """Annual planner with Markdown persistence, date assignment and ordering."""
 
@@ -515,6 +644,18 @@ class YearPlannerDialog(QtWidgets.QDialog):
             virtual_data["virtual_files"]
         )
 
+    @staticmethod
+    def _configure_planner_progress_dialog(
+        progress: QtWidgets.QProgressDialog,
+    ) -> None:
+        """Keep long filenames from expanding progress dialogs horizontally."""
+        progress.setFixedWidth(540)
+        progress.setSizeGripEnabled(False)
+        label = progress.findChild(QtWidgets.QLabel)
+        if label is not None:
+            label.setWordWrap(True)
+            label.setMaximumWidth(500)
+
     def _start_virtual_metadata_application(
         self,
         records: list[dict[str, object]],
@@ -552,6 +693,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         progress.setMinimumDuration(0)
         progress.setAutoClose(False)
         progress.setAutoReset(False)
+        self._configure_planner_progress_dialog(progress)
 
         worker.progress.connect(self._on_virtual_metadata_apply_progress)
         worker.completed.connect(self._on_virtual_metadata_apply_completed)
@@ -715,13 +857,12 @@ class YearPlannerDialog(QtWidgets.QDialog):
         )
 
     def regenerate_base_date(self) -> None:
-        """Reassign scheduled date groups consecutively from a chosen start date."""
+        """Reassign scheduled groups from a base date with optional skipped days."""
         existing_days = sorted(self._scheduled_paths)
         if not existing_days:
             return
 
-        dialog = PlannerDateDialog(self._selected_date, self)
-        dialog.setWindowTitle("Regenerar fecha base")
+        dialog = PlannerDateRegenerationDialog(self._selected_date, self)
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
 
@@ -729,11 +870,41 @@ class YearPlannerDialog(QtWidgets.QDialog):
         if not start_date.isValid():
             return
 
+        exclusion_mode, selected_weekdays, custom_dates = (
+            dialog.exclusion_settings()
+        )
+        skipped_weekdays = (
+            selected_weekdays if exclusion_mode == "weekdays" else set()
+        )
+        skipped_custom_dates = (
+            custom_dates if exclusion_mode == "dates" else set()
+        )
+
+        if skipped_weekdays == set(range(1, 8)):
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Regenerar fecha base",
+                "No se puede saltar todos los días de la semana. "
+                "Deja al menos un día disponible.",
+            )
+            return
+
         new_schedule: dict[str, list[str]] = {}
         generated_dates: list[QtCore.QDate] = []
-        for offset, old_day in enumerate(existing_days):
-            new_date = start_date.addDays(offset)
-            if not new_date.isValid():
+        candidate_date = start_date
+
+        for old_day in existing_days:
+            while candidate_date.isValid():
+                iso_date = candidate_date.toString("yyyy-MM-dd")
+                is_skipped_weekday = (
+                    candidate_date.dayOfWeek() in skipped_weekdays
+                )
+                is_skipped_custom_date = iso_date in skipped_custom_dates
+                if not is_skipped_weekday and not is_skipped_custom_date:
+                    break
+                candidate_date = candidate_date.addDays(1)
+
+            if not candidate_date.isValid():
                 QtWidgets.QMessageBox.warning(
                     self,
                     "Fecha fuera de rango",
@@ -741,25 +912,46 @@ class YearPlannerDialog(QtWidgets.QDialog):
                     "fecha inicial elegida para regenerar todos los grupos.",
                 )
                 return
-            generated_dates.append(new_date)
-            new_schedule[new_date.toString("yyyy-MM-dd")] = list(
+
+            generated_dates.append(candidate_date)
+            new_schedule[candidate_date.toString("yyyy-MM-dd")] = list(
                 self._scheduled_paths[old_day]
             )
+            candidate_date = candidate_date.addDays(1)
 
         total_items = sum(
             len(paths) for paths in self._scheduled_paths.values()
         )
         first_day = generated_dates[0].toString("dd MMM yyyy")
         last_day = generated_dates[-1].toString("dd MMM yyyy")
+
+        if skipped_weekdays:
+            weekday_labels = [
+                label
+                for day, label in PlannerDateRegenerationDialog.WEEKDAYS
+                if day in skipped_weekdays
+            ]
+            exclusion_summary = (
+                "Días que se saltarán: " + ", ".join(weekday_labels) + "."
+            )
+        elif skipped_custom_dates:
+            exclusion_summary = (
+                f"Fechas personalizadas que se saltarán: "
+                f"{len(skipped_custom_dates)}."
+            )
+        else:
+            exclusion_summary = "Sin saltos adicionales."
+
         answer = QtWidgets.QMessageBox.question(
             self,
             "Regenerar fecha base",
             (
                 f"Se reasignarán las fechas de {len(existing_days)} grupos "
                 f"({total_items} elementos), respetando el orden actual. "
-                "Cada grupo conservará sus elementos y su orden, y recibirá "
-                f"un día consecutivo desde {first_day} hasta {last_day}.\n\n"
-                "Los elementos pendientes no cambiarán.\n\n"
+                f"El primer grupo será {first_day} y el último {last_day}.\n\n"
+                f"{exclusion_summary}\n\n"
+                "Cada grupo conservará sus elementos y su orden. Los elementos "
+                "pendientes no cambiarán.\n\n"
                 "¿Continuar?"
             ),
             QtWidgets.QMessageBox.StandardButton.Yes
@@ -790,7 +982,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.status_label.setText(
             f"Fechas regeneradas desde {first_day}: "
             f"{len(existing_days)} grupos y {total_items} elementos. "
-            "Guarda el plan para conservar los cambios."
+            f"{exclusion_summary} Guarda el plan para conservar los cambios."
         )
 
     def assign_selected_to_date(self) -> None:
