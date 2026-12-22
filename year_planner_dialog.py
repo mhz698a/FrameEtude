@@ -347,37 +347,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
         ):
             return
 
-        try:
-            stored = load_virtual_files(
-                self.year,
-                master_path=self.master_path,
-            )
-            current_records = [
-                dict(record) for record in stored["virtual_files"]
-            ]
-            active_ids = {str(record.get("id", "")) for record in active}
-            for record in current_records:
-                if str(record.get("id", "")) in active_ids:
-                    record["metadata_status"] = "applying"
-                    record["metadata_error"] = ""
-            save_virtual_files(
-                self.year,
-                current_records,
-                master_path=self.master_path,
-            )
-            active = [
-                record for record in current_records
-                if str(record.get("id", "")) in active_ids
-                and record.get("status") == "matched"
-            ]
-        except Exception as error:
-            self.status_label.setText(
-                f"{self.status_label.text()}\n"
-                "No se pudo preparar la aplicación de metadatos: "
-                f"{error}"
-            )
-            return
-
         worker = VirtualFileMetadataApplyThread(
             self.year,
             self.master_path,
