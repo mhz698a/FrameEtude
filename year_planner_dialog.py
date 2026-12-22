@@ -190,7 +190,7 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
 
         scrollbar = self.verticalScrollBar()
         previous = scrollbar.value()
-        step = max(1, scrollbar.singleStep())
+        step = max(18, scrollbar.singleStep())
         scrollbar.setValue(previous + self._auto_scroll_direction * step)
         if scrollbar.value() == previous:
             self._auto_scroll_timer.stop()
@@ -1626,8 +1626,18 @@ class YearPlannerDialog(QtWidgets.QDialog):
         if target_kind == "scheduled" and not target_day:
             return
 
-        # Reuse the shared move routine so target indexes, ordering and
-        # duration/group refreshes behave exactly like internal plan moves.
+        if target_kind == "pending":
+            insert_index = max(
+                0,
+                min(int(target_index), len(self._pending_paths)),
+            )
+            self._pending_paths[insert_index:insert_index] = moving
+            self._dirty = True
+            self._rebuild_views(moving)
+            return
+
+        # Stage new paths in Pending so the shared move routine can transfer
+        # them to the selected date without duplicating its ordering logic.
         self._pending_paths.extend(moving)
         self._move_paths_to_group(
             moving,
