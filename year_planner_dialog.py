@@ -130,8 +130,9 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
         self._drop_indicator_is_line = False
         self._last_drag_pos = QtCore.QPoint()
         self._auto_scroll_direction = 0
+        self._auto_scroll_step = 1
         self._auto_scroll_timer = QtCore.QTimer(self)
-        self._auto_scroll_timer.setInterval(45)
+        self._auto_scroll_timer.setInterval(60)
         self._auto_scroll_timer.timeout.connect(self._auto_scroll_tick)
         self.setDropIndicatorShown(False)
         self.setItemDelegate(_CleanDropDelegate(self))
@@ -169,15 +170,26 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
 
     def _update_auto_scroll(self, pos: QtCore.QPoint) -> None:
         viewport_height = self.viewport().height()
-        edge_margin = min(52, max(28, viewport_height // 8))
-        if pos.y() <= edge_margin:
+        # Activate only near the edges. Speed grows quadratically as the
+        # pointer moves closer to the edge, avoiding sudden multi-row jumps.
+        edge_margin = min(40, max(24, viewport_height // 12))
+        y = pos.y()
+        direction = 0
+        progress = 0.0
+
+        if y <= edge_margin:
             direction = -1
-        elif pos.y() >= viewport_height - edge_margin:
+            progress = min(1.0, max(0.0, (edge_margin - y) / edge_margin))
+        elif y >= viewport_height - edge_margin:
             direction = 1
-        else:
-            direction = 0
+            progress = min(
+                1.0,
+                max(0.0, (y - (viewport_height - edge_margin)) / edge_margin),
+            )
 
         self._auto_scroll_direction = direction
+        self._auto_scroll_step = 1 + round(5 * progress * progress)
+
         if direction and not self._auto_scroll_timer.isActive():
             self._auto_scroll_timer.start()
         elif not direction:
@@ -190,8 +202,9 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
 
         scrollbar = self.verticalScrollBar()
         previous = scrollbar.value()
-        step = max(18, scrollbar.singleStep())
-        scrollbar.setValue(previous + self._auto_scroll_direction * step)
+        scrollbar.setValue(
+            previous + self._auto_scroll_direction * self._auto_scroll_step
+        )
         if scrollbar.value() == previous:
             self._auto_scroll_timer.stop()
             return
@@ -738,6 +751,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
             QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
         )
         self.plan_tree.setUniformRowHeights(True)
+        self.plan_tree.setVerticalScrollMode(
+            QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
         self.plan_tree.setDragEnabled(True)
         self.plan_tree.setAcceptDrops(True)
         self.plan_tree.viewport().setAcceptDrops(True)
