@@ -312,10 +312,12 @@ class YearPlannerDialog(QtWidgets.QDialog):
         reconcile_note = ""
         matched_count = len(reconciliation.get("matched", []))
         conflict_count = len(reconciliation.get("conflicts", []))
-        if matched_count or conflict_count:
+        detached_count = len(reconciliation.get("detached", []))
+        if matched_count or conflict_count or detached_count:
             reconcile_note = (
                 f" Asociación automática: {matched_count} vinculados, "
-                f"{conflict_count} en conflicto."
+                f"{conflict_count} en conflicto, "
+                f"{detached_count} recuperados como ficticios."
             )
         self.status_label.setText(
             f"Inventario cargado: {len(inventory['files'])} archivos y "
