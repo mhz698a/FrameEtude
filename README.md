@@ -28,7 +28,7 @@ El documento contiene bloques Markdown administrados e independientes para el ca
 
 Una ficha ficticia guarda el nombre completo esperado, la carpeta prevista y los metadatos futuros. Se muestra en la misma tabla y en el mismo calendario que los videos reales, con un acento amarillo oscuro. No crea un archivo físico.
 
-La asociación se realiza por nombre completo, sin distinguir mayúsculas. Solo se asocia automáticamente cuando existe una única coincidencia dentro del inventario anual. Los nombres duplicados generan un conflicto visible y no se elige un archivo arbitrariamente. Si la ficha ya estaba programada, la asociación sustituye su referencia interna por la ruta real y conserva la fecha y el orden.
+La asociación se realiza por nombre completo, sin distinguir mayúsculas. Solo se asocia automáticamente cuando existe una única coincidencia dentro del inventario anual. Los nombres duplicados generan un conflicto visible y no se elige un archivo arbitrariamente. Si la ficha ya estaba programada, la asociación sustituye su referencia interna por la ruta real y conserva la fecha y el orden. Si el video asociado se mueve fuera del inventario o desaparece, la ficha vuelve a estado ficticio y recupera su referencia en la misma posición del calendario; si aparece una nueva coincidencia única, puede asociarse de nuevo.
 
 Después de asociar el video, FrameEtude aplica únicamente los campos no vacíos de la ficha. Las etiquetas y comentarios no definidos se conservan. Los comentarios ajenos a FrameEtude nunca se reemplazan automáticamente; los campos de comentario bloqueados quedan pendientes de reintento. La escritura de metadatos reservados está limitada a MP4/M4V.
 
