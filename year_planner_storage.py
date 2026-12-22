@@ -52,6 +52,9 @@ class VirtualFileRecord(TypedDict):
     status: str
     matched_path: str
     conflict_reason: str
+    metadata_status: str
+    metadata_applied_fields: list[str]
+    metadata_error: str
 
 
 def _normalize_year(year: int | str) -> str:
@@ -500,6 +503,36 @@ def _validate_virtual_file_record(
     if status != "conflict":
         conflict_reason = ""
 
+    metadata_status = str(
+        value.get("metadata_status", "pending")
+    ).strip().lower()
+    if metadata_status not in {
+        "pending", "applying", "applied", "partial",
+        "blocked", "failed", "unsupported",
+    }:
+        raise ValueError(
+            f"Estado de aplicación de metadatos inválido: {metadata_status!r}"
+        )
+
+    raw_applied_fields = value.get("metadata_applied_fields", [])
+    if not isinstance(raw_applied_fields, list):
+        raise ValueError(
+            f"Los campos aplicados de {filename} deben ser una lista."
+        )
+    metadata_applied_fields = []
+    for raw_key in raw_applied_fields:
+        key = str(raw_key).strip()
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", key):
+            raise ValueError(f"Campo aplicado inválido: {key!r}")
+        if key not in metadata:
+            raise ValueError(
+                f"El campo aplicado '{key}' no existe en los metadatos de {filename}."
+            )
+        if key not in metadata_applied_fields:
+            metadata_applied_fields.append(key)
+
+    metadata_error = str(value.get("metadata_error", "")).strip()
+
     return {
         "id": identifier,
         "year": year_text,
@@ -509,6 +542,9 @@ def _validate_virtual_file_record(
         "status": status,
         "matched_path": matched_path,
         "conflict_reason": conflict_reason,
+        "metadata_status": metadata_status,
+        "metadata_applied_fields": metadata_applied_fields,
+        "metadata_error": metadata_error,
     }
 
 
@@ -528,6 +564,9 @@ def new_virtual_file_record(
         "status": "pending",
         "matched_path": "",
         "conflict_reason": "",
+        "metadata_status": "pending",
+        "metadata_applied_fields": [],
+        "metadata_error": "",
     }
     return _validate_virtual_file_record(record, year)
 
