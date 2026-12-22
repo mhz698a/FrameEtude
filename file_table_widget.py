@@ -581,7 +581,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
             return False
 
         key = self.COLUMNS[column][1]
-        if key in {"audio", "duration"}:
+        if key == "audio":
             return False
 
         try:
@@ -624,7 +624,11 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 target["filename"] = new_filename
             else:
                 metadata = dict(target.get("metadata", {}))
-                metadata[key] = str(value)
+                normalized_value = str(value).strip()
+                if normalized_value:
+                    metadata[key] = normalized_value
+                else:
+                    metadata.pop(key, None)
                 target["metadata"] = metadata
 
             save_virtual_files(
@@ -682,7 +686,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
             return
 
         key = self.COLUMNS[column][1]
-        if key in {"audio", "duration"}:
+        if key == "audio":
             return
 
         header_item = self.horizontalHeaderItem(column)
@@ -1309,10 +1313,11 @@ class FileTableWidget(QtWidgets.QTableWidget):
             return
 
         key = self.COLUMNS[column][1]
-        if key in ("audio", "duration"):
+        is_virtual = self._is_virtual_file_row(row)
+        if key == "audio" or (key == "duration" and not is_virtual):
             return
 
-        if self._is_virtual_file_row(row):
+        if is_virtual:
             self._edit_virtual_file_cell(row, column, item)
             return
 
@@ -1921,7 +1926,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
                 if self._is_virtual_file_row(index.row()):
                     virtual_row = index.row()
-                    if logical_key not in ("audio", "duration"):
+                    if logical_key != "audio":
                         menu.addAction(
                             "Editar esta celda",
                             self.edit_current_cell,
