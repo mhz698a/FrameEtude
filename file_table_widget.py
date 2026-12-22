@@ -1600,34 +1600,6 @@ class FileTableWidget(QtWidgets.QTableWidget):
         ):
             return
 
-        try:
-            stored = load_virtual_files(year, master_path=master_path)
-            current_records = [
-                dict(record) for record in stored["virtual_files"]
-            ]
-            active_ids = {str(record.get("id", "")) for record in active}
-            for record in current_records:
-                if str(record.get("id", "")) in active_ids:
-                    record["metadata_status"] = "applying"
-                    record["metadata_error"] = ""
-            save_virtual_files(
-                year,
-                current_records,
-                master_path=master_path,
-            )
-            active = [
-                record for record in current_records
-                if str(record.get("id", "")) in active_ids
-                and record.get("status") == "matched"
-            ]
-        except Exception as error:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Aplicar metadatos de archivos ficticios",
-                f"No se pudo preparar la aplicación de metadatos.\n{error}",
-            )
-            return
-
         worker = VirtualFileMetadataApplyThread(
             year,
             str(master_path),
@@ -1647,6 +1619,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
             else None
         )
         self._virtual_metadata_apply_thread = worker
+        self.setEnabled(False)
         worker.start()
 
     @QtCore.pyqtSlot(int, int, str)
@@ -1667,6 +1640,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
     @QtCore.pyqtSlot(object)
     def _on_virtual_metadata_apply_completed(self, report: object) -> None:
+        self.setEnabled(True)
         if not isinstance(report, dict):
             return
 
