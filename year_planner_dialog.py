@@ -9,7 +9,6 @@ from year_planner_storage import (
     load_year_plan,
     load_virtual_files,
     reconcile_virtual_file_records,
-    save_virtual_files,
     save_year_plan,
     virtual_plan_path,
 )
@@ -979,6 +978,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
         if virtual_metadata_thread is not None and virtual_metadata_thread.isRunning():
             virtual_metadata_thread.requestInterruption()
             virtual_metadata_thread.wait()
+        progress = self._virtual_metadata_progress_dialog
+        if progress is not None:
+            progress.close()
+            progress.deleteLater()
+            self._virtual_metadata_progress_dialog = None
 
         if not self._dirty and not self._metadata_sync_pending:
             event.accept()
