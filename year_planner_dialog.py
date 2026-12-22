@@ -574,9 +574,23 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.assignment_date_status.setMinimumWidth(170)
         self.assignment_date_status.setStyleSheet("color: #aaaaaa;")
         date_row.addWidget(self.assignment_date_status)
+        self.previous_day_button = QtWidgets.QPushButton("◀")
+        self.previous_day_button.setFixedWidth(32)
+        self.previous_day_button.setToolTip("Retroceder un día")
+        self.previous_day_button.clicked.connect(
+            lambda: self._shift_assignment_date(-1)
+        )
+        date_row.addWidget(self.previous_day_button)
         self.date_picker_button = QtWidgets.QPushButton("Elegir fecha...")
         self.date_picker_button.clicked.connect(self._select_assignment_date)
         date_row.addWidget(self.date_picker_button)
+        self.next_day_button = QtWidgets.QPushButton("▶")
+        self.next_day_button.setFixedWidth(32)
+        self.next_day_button.setToolTip("Avanzar un día")
+        self.next_day_button.clicked.connect(
+            lambda: self._shift_assignment_date(1)
+        )
+        date_row.addWidget(self.next_day_button)
         date_row.addStretch(1)
         plan_column.addLayout(date_row)
 
@@ -954,16 +968,30 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._dirty = True
         self._rebuild_views(selected_paths)
 
+    def _refresh_assignment_date_display(self) -> None:
+        self.selected_date_label.setText(
+            self._selected_date.toString("dd MMM yyyy")
+        )
+        self._update_assignment_date_status()
+        self._update_buttons()
+
+    def _shift_assignment_date(self, offset: int) -> None:
+        shifted_date = self._selected_date.addDays(int(offset))
+        if not shifted_date.isValid():
+            return
+        self._selected_date = shifted_date
+        self._refresh_assignment_date_display()
+
     def _select_assignment_date(self) -> None:
         dialog = PlannerDateDialog(self._selected_date, self)
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
 
-        self._selected_date = dialog.calendar.selectedDate()
-        self.selected_date_label.setText(
-            self._selected_date.toString("dd MMM yyyy")
-        )
-        self._update_assignment_date_status()
+        selected_date = dialog.calendar.selectedDate()
+        if not selected_date.isValid():
+            return
+        self._selected_date = selected_date
+        self._refresh_assignment_date_display()
 
     def regenerate_base_date(self) -> None:
         """Reassign scheduled groups from a base date with optional skipped days."""
@@ -1073,9 +1101,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             for relative_path, _kind, _day in self._selected_plan_files()
         ]
         self._selected_date = start_date
-        self.selected_date_label.setText(
-            self._selected_date.toString("dd MMM yyyy")
-        )
+        self._refresh_assignment_date_display()
 
         if new_schedule == self._scheduled_paths:
             self.status_label.setText(
@@ -1092,30 +1118,36 @@ class YearPlannerDialog(QtWidgets.QDialog):
             f"{exclusion_summary} Guarda el plan para conservar los cambios."
         )
 
-    def assign_selected_to_date(self) -> None:
+    def _selected_paths_for_assignment(self) -> list[str]:
+        """Return selected plan entries that should move to the chosen date."""
         selected = self._selected_plan_files()
-        selected_pending = [
-            relative_path
-            for relative_path, kind, _day in selected
-            if kind == "pending" and relative_path not in self._missing_paths
-        ]
-        if (
-            not selected_pending
-            or len(selected_pending) != len(selected)
+        if not selected or any(
+            path in self._missing_paths
+            or kind not in {"pending", "scheduled"}
+            for path, kind, _day in selected
         ):
+            return []
+
+        target_day = self._selected_date.toString("yyyy-MM-dd")
+        return [
+            path
+            for path, kind, assigned_day in selected
+            if kind == "pending" or assigned_day != target_day
+        ]
+
+    def assign_selected_to_date(self) -> None:
+        moving = self._selected_paths_for_assignment()
+        if not moving:
             return
 
         day = self._selected_date.toString("yyyy-MM-dd")
-        selected_set = set(selected_pending)
-        moving = [
-            path for path in self._pending_paths if path in selected_set
-        ]
-        self._pending_paths = [
-            path for path in self._pending_paths if path not in selected_set
-        ]
-        self._scheduled_paths.setdefault(day, []).extend(moving)
-        self._dirty = True
-        self._rebuild_views(moving)
+        target_index = len(self._scheduled_paths.get(day, []))
+        self._move_paths_to_group(
+            moving,
+            "scheduled",
+            day,
+            target_index,
+        )
 
     def unassign_selected(self) -> None:
         selected = self._selected_plan_files()
@@ -1722,9 +1754,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         selected = self._selected_plan_files() if hasattr(
             self, "plan_tree"
         ) else []
-        can_assign = bool(selected) and all(
-            kind == "pending" and path not in self._missing_paths
-            for path, kind, _day in selected
+        can_assign = bool(
+            self._selected_paths_for_assignment() if selected else []
         )
         can_unassign = bool(selected) and all(
             kind == "scheduled" and path not in self._missing_paths
