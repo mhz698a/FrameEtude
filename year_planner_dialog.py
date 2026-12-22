@@ -1152,15 +1152,90 @@ class YearPlannerDialog(QtWidgets.QDialog):
 
         return f"{label}   ·   TITLE: {title_text}"
 
+    def _entry_tooltip(
+        self,
+        relative_path: str,
+        scheduled_day: str = "",
+    ) -> str:
+        entry = self._entries.get(relative_path, {})
+        filename = str(
+            entry.get("filename", Path(relative_path).name)
+            or Path(relative_path).name
+        )
+        source_folder = str(entry.get("source_folder", "") or "master")
+
+        if relative_path in self._virtual_plan_paths:
+            record = self._virtual_records.get(relative_path, {})
+            metadata = record.get("metadata", {})
+            title = (
+                str(metadata.get("title", "") or "")
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .strip()
+                if isinstance(metadata, dict)
+                else ""
+            )
+            lines = [
+                "ARCHIVO FICTICIO",
+                f"Nombre esperado: {record.get('filename') or filename}",
+                f"Carpeta prevista: {record.get('relative_folder') or 'master'}",
+                f"TITLE: {title or '(sin valor)'}",
+                f"Estado: {record.get('status') or 'pending'}",
+            ]
+            conflict_reason = str(
+                record.get("conflict_reason", "") or ""
+            ).strip()
+            if conflict_reason:
+                lines.append(f"Motivo del conflicto: {conflict_reason}")
+            else:
+                lines.append(
+                    "Todavía no existe un archivo físico asociado."
+                )
+        else:
+            if relative_path in self._missing_paths:
+                title_text = "(no disponible)"
+            elif relative_path in self._title_cache:
+                title_text = (
+                    self._title_cache[relative_path] or "(sin valor)"
+                )
+            elif relative_path in self._title_requested:
+                title_text = "(leyendo...)"
+            else:
+                title_text = "(no disponible)"
+
+            lines = [
+                f"Archivo: {filename}",
+                f"Carpeta: {source_folder}",
+                f"Ruta relativa: {relative_path}",
+                f"TITLE: {title_text}",
+            ]
+
+        if scheduled_day:
+            lines.insert(0, f"Fecha: {scheduled_day}")
+        return "\n".join(lines)
+
     def _refresh_entry_label(self, relative_path: str) -> None:
         label = self._entry_label(relative_path)
         available_item = self._available_items.get(relative_path)
         if available_item is not None:
             available_item.setText(label)
+            available_item.setToolTip(
+                self._entry_tooltip(relative_path)
+            )
 
         plan_item = self._plan_items.get(relative_path)
         if plan_item is not None:
             plan_item.setText(0, label)
+            kind = str(plan_item.data(0, KIND_ROLE) or "")
+            scheduled_day = (
+                str(plan_item.data(0, DATE_ROLE) or "")
+                if kind == "scheduled"
+                else ""
+            )
+            plan_item.setToolTip(
+                0,
+                self._entry_tooltip(relative_path, scheduled_day),
+            )
 
     @QtCore.pyqtSlot(str, str)
     def _on_title_ready(self, relative_path: str, title: str) -> None:
@@ -1224,17 +1299,15 @@ class YearPlannerDialog(QtWidgets.QDialog):
         background = QtGui.QColor("#765A00")
         foreground = QtGui.QColor("#FFF1B8")
         record = self._virtual_records[relative_path]
-        conflict_reason = str(record.get("conflict_reason", "")).strip()
-        tooltip = (
-            "ARCHIVO FICTICIO\n"
-            f"Nombre esperado: {record['filename']}\n"
-            f"Carpeta prevista: {record['relative_folder'] or 'master'}\n"
-            f"Estado: {record['status']}\n"
+        scheduled_day = (
+            str(item.data(0, DATE_ROLE) or "")
+            if not isinstance(item, QtWidgets.QListWidgetItem)
+            else ""
         )
-        if conflict_reason:
-            tooltip += f"Motivo del conflicto: {conflict_reason}"
-        else:
-            tooltip += "Todavía no existe un archivo físico asociado."
+        tooltip = self._entry_tooltip(
+            relative_path,
+            scheduled_day,
+        )
 
         if isinstance(item, QtWidgets.QListWidgetItem):
             item.setBackground(background)
@@ -1751,7 +1824,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 self._entry_label(relative_path)
             )
             item.setData(PATH_ROLE, relative_path)
-            item.setToolTip(relative_path)
+            item.setToolTip(self._entry_tooltip(relative_path))
             self._style_virtual_item(item, relative_path)
             self.available_list.addItem(item)
             self._available_items[relative_path] = item
@@ -1781,7 +1854,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 (item.flags() | QtCore.Qt.ItemFlag.ItemIsDragEnabled)
                 & ~QtCore.Qt.ItemFlag.ItemIsDropEnabled
             )
-            item.setToolTip(0, relative_path)
+            item.setToolTip(
+                0,
+                self._entry_tooltip(relative_path),
+            )
             self._style_virtual_item(item, relative_path)
             pending_group.addChild(item)
             self._plan_items[relative_path] = item
@@ -1819,7 +1895,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
                     & ~QtCore.Qt.ItemFlag.ItemIsDropEnabled
                 )
                 item.setData(0, DATE_ROLE, day)
-                item.setToolTip(0, f"{day}\n{relative_path}")
+                item.setToolTip(
+                    0,
+                    self._entry_tooltip(relative_path, day),
+                )
                 self._style_virtual_item(item, relative_path)
                 day_group.addChild(item)
                 self._plan_items[relative_path] = item
