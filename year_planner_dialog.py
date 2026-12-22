@@ -24,7 +24,18 @@ KIND_ROLE = PATH_ROLE + 1
 DATE_ROLE = PATH_ROLE + 2
 
 class _CleanDropDelegate(QtWidgets.QStyledItemDelegate):
-    """Evita marcos/indicadores extraños del estilo al pintar filas."""
+    """Evita marcos/indicadores extraños del estilo y mantiene altura uniforme."""
+
+    ROW_HEIGHT = 22
+
+    def sizeHint(
+        self,
+        option: QtWidgets.QStyleOptionViewItem,
+        index: QtCore.QModelIndex,
+    ) -> QtCore.QSize:
+        size = super().sizeHint(option, index)
+        size.setHeight(self.ROW_HEIGHT)
+        return size
 
     def paint(
         self,
@@ -449,8 +460,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 border-radius: 4px;
                 padding: 4px;
             }
-            QListWidget::item, QTreeWidget::item {
+            QListWidget::item {
                 padding: 5px 6px;
+            }
+            QTreeWidget::item {
+                padding: 0px 6px;
             }
             QListWidget::item:selected, QTreeWidget::item:selected {
                 background: #245a91;
