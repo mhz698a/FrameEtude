@@ -14,7 +14,6 @@ from metadata_edit_lib import (
     save_mp4_updates,
 )
 from year_planner_storage import (
-    load_virtual_file_application_state,
     update_virtual_file_application_state,
     virtual_file_id_from_plan_path,
 )
