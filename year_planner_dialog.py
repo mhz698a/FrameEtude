@@ -1006,6 +1006,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
         return True
 
     def closeEvent(self, event) -> None:
+        virtual_metadata_thread = self._virtual_metadata_apply_thread
+        if virtual_metadata_thread is not None and virtual_metadata_thread.isRunning():
+            virtual_metadata_thread.requestInterruption()
+            virtual_metadata_thread.wait()
+
         if not self._dirty and not self._metadata_sync_pending:
             event.accept()
             return
