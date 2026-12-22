@@ -368,13 +368,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 background: #245a91;
                 color: #ffffff;
             }
-            QTreeWidget::item {
-                border: 1px solid transparent;
-            }
-            QTreeWidget::item:selected:focus {
-                border: 1px solid #ffffff;
-                border-radius: 5px;
-            }
             QTreeWidget::branch { background: #171717; }
             QPushButton, QDateEdit {
                 background: #383838;
