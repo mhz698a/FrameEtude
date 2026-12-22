@@ -1489,6 +1489,30 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
         return year, master_path, relative_folder
 
+    def _last_video_filename_base(self, folder_path: str) -> str:
+        """Return the stem of the last video using the table's natural sort."""
+        allowed_extensions = {
+            ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".flv"
+        }
+        try:
+            with os.scandir(folder_path) as scan:
+                entries = [
+                    entry
+                    for entry in scan
+                    if entry.is_file()
+                    and os.path.splitext(entry.name)[1].lower()
+                    in allowed_extensions
+                ]
+        except OSError:
+            return ""
+
+        if not entries:
+            return ""
+
+        sort_key = windows_sort_key()
+        entries.sort(key=lambda entry: sort_key(entry.name))
+        return Path(entries[-1].name).stem
+
     def create_virtual_file(self) -> None:
         """Create a pending virtual file from the current table folder."""
         try:
@@ -1504,6 +1528,9 @@ class FileTableWidget(QtWidgets.QTableWidget):
         dialog = VirtualFileDialog(
             year,
             relative_folder=relative_folder,
+            last_filename_base=self._last_video_filename_base(
+                self._current_folder
+            ),
             parent=self,
         )
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
