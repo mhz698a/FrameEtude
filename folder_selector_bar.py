@@ -57,9 +57,13 @@ class FolderSelectorBar(QtWidgets.QListWidget):
     def show_context_menu(self, pos: QtCore.QPoint):
         item = self.itemAt(pos)
         if item is not None:
-            # A right-click should select and open the folder before showing
-            # its context menu, matching the left-click navigation behavior.
-            self.setCurrentItem(item)
+            # Select the item for context-menu actions without navigating.
+            # Left-click remains the only gesture that emits folderSelected.
+            signals_were_blocked = self.blockSignals(True)
+            try:
+                self.setCurrentItem(item)
+            finally:
+                self.blockSignals(signals_were_blocked)
             self.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
 
         menu = QtWidgets.QMenu(self)
