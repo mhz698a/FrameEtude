@@ -1629,6 +1629,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
         )
         worker.progress.connect(self._on_virtual_metadata_apply_progress)
         worker.completed.connect(self._on_virtual_metadata_apply_completed)
+        worker.finished.connect(worker.deleteLater)
         worker.finished.connect(
             lambda current=worker: setattr(
                 self,
