@@ -24,6 +24,72 @@ KIND_ROLE = PATH_ROLE + 1
 DATE_ROLE = PATH_ROLE + 2
 
 
+class PlannerTreeWidget(QtWidgets.QTreeWidget):
+    """Tree widget that delegates internal drops to the annual-plan model."""
+
+    drop_requested = QtCore.pyqtSignal(object, str, object, int)
+
+    def dropEvent(self, event) -> None:
+        selected_paths = []
+        for item in self.selectedItems():
+            kind = item.data(0, KIND_ROLE)
+            relative_path = item.data(0, PATH_ROLE)
+            if kind in {"pending", "scheduled"} and relative_path:
+                selected_paths.append(str(relative_path))
+
+        if not selected_paths:
+            event.ignore()
+            return
+
+        target_item = self.itemAt(event.position().toPoint())
+        indicator = self.dropIndicatorPosition()
+
+        if target_item is None:
+            target_item = self.topLevelItem(0)
+            if target_item is None:
+                event.ignore()
+                return
+            target_group = target_item
+            insert_index = target_group.childCount()
+        else:
+            target_kind = str(target_item.data(0, KIND_ROLE) or "")
+            if target_kind in {"pending_group", "day_group"}:
+                target_group = target_item
+                insert_index = target_group.childCount()
+            else:
+                target_group = target_item.parent()
+                if target_group is None:
+                    event.ignore()
+                    return
+                target_index = target_group.indexOfChild(target_item)
+                if indicator == QtWidgets.QAbstractItemView.DropIndicatorPosition.AboveItem:
+                    insert_index = target_index
+                else:
+                    insert_index = target_index + 1
+
+        group_kind = str(target_group.data(0, KIND_ROLE) or "")
+        if group_kind == "pending_group":
+            target_kind = "pending"
+            target_day = None
+        elif group_kind == "day_group":
+            target_kind = "scheduled"
+            target_day = str(target_group.data(0, DATE_ROLE) or "")
+            if not target_day:
+                event.ignore()
+                return
+        else:
+            event.ignore()
+            return
+
+        self.drop_requested.emit(
+            selected_paths,
+            target_kind,
+            target_day,
+            insert_index,
+        )
+        event.accept()
+
+
 class PlannerDateDialog(QtWidgets.QDialog):
     """Calendar dialog with explicit month and year selectors."""
 
@@ -240,12 +306,26 @@ class YearPlannerDialog(QtWidgets.QDialog):
         plan_header.addWidget(self.plan_summary_label)
         plan_column.addLayout(plan_header)
 
-        self.plan_tree = QtWidgets.QTreeWidget()
+        self.plan_tree = PlannerTreeWidget()
         self.plan_tree.setHeaderHidden(True)
         self.plan_tree.setSelectionMode(
             QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
         )
+        self.plan_tree.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
+        )
         self.plan_tree.setUniformRowHeights(True)
+        self.plan_tree.setDragEnabled(True)
+        self.plan_tree.setAcceptDrops(True)
+        self.plan_tree.viewport().setAcceptDrops(True)
+        self.plan_tree.setDropIndicatorShown(True)
+        self.plan_tree.setDragDropMode(
+            QtWidgets.QAbstractItemView.DragDropMode.DragDrop
+        )
+        self.plan_tree.setDefaultDropAction(
+            QtCore.Qt.DropAction.MoveAction
+        )
+        self.plan_tree.drop_requested.connect(self._handle_plan_drop)
         self.plan_tree.itemSelectionChanged.connect(self._update_buttons)
         plan_column.addWidget(self.plan_tree, 1)
 
@@ -679,29 +759,167 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._dirty = True
         self._rebuild_views(restored)
 
+    def _plan_group_sequence(self) -> list[tuple[str, str | None]]:
+        return [("pending", None)] + [
+            ("scheduled", day) for day in sorted(self._scheduled_paths)
+        ]
+
+    def _paths_for_group(
+        self,
+        kind: str,
+        day: str | None,
+    ) -> list[str]:
+        if kind == "pending":
+            return self._pending_paths
+        if kind == "scheduled" and day:
+            return self._scheduled_paths.get(day, [])
+        return []
+
+    def _move_target_for_item(
+        self,
+        selected_item: tuple[str, str, str | None],
+        offset: int,
+    ) -> tuple[str, str | None, int] | None:
+        relative_path, kind, day = selected_item
+        if relative_path in self._missing_paths or offset not in {-1, 1}:
+            return None
+
+        groups = self._plan_group_sequence()
+        try:
+            group_index = groups.index((kind, day))
+        except ValueError:
+            return None
+
+        current_paths = self._paths_for_group(kind, day)
+        if relative_path not in current_paths:
+            return None
+
+        item_index = current_paths.index(relative_path)
+        target_index = item_index + offset
+        if 0 <= target_index < len(current_paths):
+            return kind, day, target_index
+
+        target_group_index = group_index + offset
+        if not 0 <= target_group_index < len(groups):
+            return None
+
+        target_kind, target_day = groups[target_group_index]
+        target_paths = self._paths_for_group(target_kind, target_day)
+        insert_index = len(target_paths) if offset < 0 else 0
+        return target_kind, target_day, insert_index
+
+    def _move_paths_to_group(
+        self,
+        relative_paths: list[str],
+        target_kind: str,
+        target_day: str | None,
+        target_index: int,
+    ) -> None:
+        moving = list(dict.fromkeys(
+            path
+            for path in relative_paths
+            if path not in self._missing_paths
+            and (
+                path in self._pending_paths
+                or any(path in paths for paths in self._scheduled_paths.values())
+            )
+        ))
+        if not moving or target_kind not in {"pending", "scheduled"}:
+            return
+        if target_kind == "scheduled" and not target_day:
+            return
+
+        target_original = self._paths_for_group(target_kind, target_day)
+        target_index = max(0, min(int(target_index), len(target_original)))
+        moving_set = set(moving)
+        removed_before_target = 0
+
+        for path in moving:
+            if target_kind == "pending":
+                if path in self._pending_paths:
+                    source_index = self._pending_paths.index(path)
+                    if source_index < target_index:
+                        removed_before_target += 1
+            elif target_day in self._scheduled_paths:
+                source_paths = self._scheduled_paths[target_day]
+                if path in source_paths:
+                    source_index = source_paths.index(path)
+                    if source_index < target_index:
+                        removed_before_target += 1
+
+        old_pending = list(self._pending_paths)
+        old_scheduled = {
+            day: list(paths) for day, paths in self._scheduled_paths.items()
+        }
+
+        self._pending_paths = [
+            path for path in self._pending_paths if path not in moving_set
+        ]
+        for day in list(self._scheduled_paths):
+            self._scheduled_paths[day] = [
+                path
+                for path in self._scheduled_paths[day]
+                if path not in moving_set
+            ]
+            if not self._scheduled_paths[day] and not (
+                target_kind == "scheduled" and day == target_day
+            ):
+                del self._scheduled_paths[day]
+
+        if target_kind == "pending":
+            destination = self._pending_paths
+        else:
+            destination = self._scheduled_paths.setdefault(target_day, [])
+
+        adjusted_index = max(0, min(
+            target_index - removed_before_target,
+            len(destination),
+        ))
+        destination[adjusted_index:adjusted_index] = moving
+
+        if (
+            self._pending_paths == old_pending
+            and self._scheduled_paths == old_scheduled
+        ):
+            return
+
+        self._dirty = True
+        self._rebuild_views(moving)
+
+    def _handle_plan_drop(
+        self,
+        relative_paths: list[str],
+        target_kind: str,
+        target_day: str | None,
+        target_index: int,
+    ) -> None:
+        self._move_paths_to_group(
+            list(relative_paths),
+            target_kind,
+            target_day,
+            target_index,
+        )
+
     def move_selected(self, offset: int) -> None:
         selected = self._selected_plan_files()
         if len(selected) != 1:
             return
 
         relative_path, kind, day = selected[0]
-        if kind != "scheduled" or not day:
-            return
-
-        if relative_path in self._missing_paths:
-            return
-        day_paths = self._scheduled_paths.get(day, [])
-        current_index = day_paths.index(relative_path)
-        target_index = current_index + offset
-        if not 0 <= target_index < len(day_paths):
-            return
-
-        day_paths[current_index], day_paths[target_index] = (
-            day_paths[target_index],
-            day_paths[current_index],
+        target = self._move_target_for_item(
+            (relative_path, kind, day),
+            offset,
         )
-        self._dirty = True
-        self._rebuild_views([relative_path])
+        if target is None:
+            return
+
+        target_kind, target_day, target_index = target
+        self._move_paths_to_group(
+            [relative_path],
+            target_kind,
+            target_day,
+            target_index,
+        )
 
     def remove_selected_from_plan(self) -> None:
         selected = self._selected_plan_files()
@@ -780,8 +998,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         )
         pending_group.setData(0, KIND_ROLE, "pending_group")
         pending_group.setFlags(
-            pending_group.flags()
+            (pending_group.flags() | QtCore.Qt.ItemFlag.ItemIsDropEnabled)
             & ~QtCore.Qt.ItemFlag.ItemIsSelectable
+            & ~QtCore.Qt.ItemFlag.ItemIsDragEnabled
         )
         self.plan_tree.addTopLevelItem(pending_group)
 
@@ -809,8 +1028,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
             day_group.setData(0, KIND_ROLE, "day_group")
             day_group.setData(0, DATE_ROLE, day)
             day_group.setFlags(
-                day_group.flags()
+                (day_group.flags() | QtCore.Qt.ItemFlag.ItemIsDropEnabled)
                 & ~QtCore.Qt.ItemFlag.ItemIsSelectable
+                & ~QtCore.Qt.ItemFlag.ItemIsDragEnabled
             )
             self.plan_tree.addTopLevelItem(day_group)
 
@@ -1051,18 +1271,16 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.unassign_button.setEnabled(can_unassign)
         self.remove_button.setEnabled(bool(selected))
 
-        can_reorder = len(selected) == 1 and can_unassign
-        self.move_up_button.setEnabled(False)
-        self.move_down_button.setEnabled(False)
-        if can_reorder:
-            relative_path, _kind, day = selected[0]
-            day_paths = self._scheduled_paths.get(day or "", [])
-            if relative_path in day_paths:
-                index = day_paths.index(relative_path)
-                self.move_up_button.setEnabled(index > 0)
-                self.move_down_button.setEnabled(
-                    index < len(day_paths) - 1
-                )
+        can_reorder = (
+            len(selected) == 1
+            and selected[0][0] not in self._missing_paths
+        )
+        self.move_up_button.setEnabled(
+            can_reorder and self._move_target_for_item(selected[0], -1) is not None
+        )
+        self.move_down_button.setEnabled(
+            can_reorder and self._move_target_for_item(selected[0], 1) is not None
+        )
 
     @QtCore.pyqtSlot(int, int, str)
     def _on_metadata_sync_progress(
