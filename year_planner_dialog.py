@@ -50,6 +50,28 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
         self.setDropIndicatorShown(False)
         self.setItemDelegate(_CleanDropDelegate(self))
 
+    def startDrag(self, supportedActions) -> None:
+        """Start a move drag without Qt's automatic post-drop source removal.
+
+        The planner updates its own path lists and rebuilds the tree in
+        _move_paths_to_group. QAbstractItemView.startDrag would otherwise
+        remove the source indexes again after the MoveAction completes.
+        """
+        indexes = self.selectedIndexes()
+        if not indexes:
+            return
+
+        mime_data = self.model().mimeData(indexes)
+        if mime_data is None:
+            return
+
+        drag = QtGui.QDrag(self)
+        drag.setMimeData(mime_data)
+        drag.exec(
+            QtCore.Qt.DropAction.MoveAction,
+            QtCore.Qt.DropAction.MoveAction,
+        )
+
     def dragMoveEvent(self, event) -> None:
         pos = event.position().toPoint()
         item = self.itemAt(pos)
