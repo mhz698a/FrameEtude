@@ -15,6 +15,24 @@ Una aplicación de escritorio moderna para **navegar, inspeccionar y recortar vi
 - **Visión de letras**: Panel especializado para visualización de subtítulos y letras
 - **Soporte SMB**: Acceso a comparticiones de red Windows
 - **Gestor de letras**: Aplicación complementaria para gestión de letras de canciones
+- **Planeador anual de videos**: inventario por año, calendario de publicación y relaciones de precedencia `After of...`
+- **Archivos ficticios**: reserva nombres y metadatos de videos que todavía no han llegado; al aparecer el video con el nombre esperado, se asocia automáticamente y recibe los campos definidos
+
+## Planeador anual y archivos ficticios
+
+El planeador trabaja con el inventario recursivo de la carpeta `master` del año activo y mantiene el calendario en:
+
+`master/{prefix}. wroad/The_Year_{year}.md`
+
+El documento contiene bloques Markdown administrados e independientes para el calendario y las fichas de archivos ficticios. La regeneración del inventario conserva ambos bloques y el contenido escrito fuera de ellos.
+
+Una ficha ficticia guarda el nombre completo esperado, la carpeta prevista y los metadatos futuros. Se muestra en la misma tabla y en el mismo calendario que los videos reales, con un acento amarillo oscuro. No crea un archivo físico.
+
+La asociación se realiza por nombre completo, sin distinguir mayúsculas. Solo se asocia automáticamente cuando existe una única coincidencia dentro del inventario anual. Los nombres duplicados generan un conflicto visible y no se elige un archivo arbitrariamente. Si la ficha ya estaba programada, la asociación sustituye su referencia interna por la ruta real y conserva la fecha y el orden.
+
+Después de asociar el video, FrameEtude aplica únicamente los campos no vacíos de la ficha. Las etiquetas y comentarios no definidos se conservan. Los comentarios ajenos a FrameEtude nunca se reemplazan automáticamente; los campos de comentario bloqueados quedan pendientes de reintento. La escritura de metadatos reservados está limitada a MP4/M4V.
+
+El estado de aplicación y la lista de campos completados se guardan junto a la ficha. Esto permite reintentar operaciones parciales o interrumpidas sin volver a aplicar campos que ya quedaron registrados como completados. El guardado del planeador sigue siendo responsable de sincronizar las relaciones `After of...` administradas por el calendario.
 
 ## ✅ Requisitos
 
@@ -124,6 +142,11 @@ FrameEtude/
 ├── lirycs_mgr.pyw                # Gestor de letras de canciones
 ├── video_main.py                 # Lógica principal de video
 ├── file_table_widget.py           # Widget tabla de archivos
+├── year_planner_dialog.py         # Planeador anual y calendario de videos
+├── year_planner_inventory.py      # Inventario recursivo del año
+├── year_planner_storage.py        # Persistencia Markdown del plan y fichas ficticias
+├── year_planner_metadata.py       # Sincronización After of... y metadatos reservados
+├── virtual_file_dialog.py         # Alta y edición de archivos ficticios
 ├── config.py                      # Gestión de configuración
 ├── ocr_lib.py                     # Funciones OCR
 ├── cut_lib.py                     # Biblioteca de recorte de video
