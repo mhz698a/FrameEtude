@@ -23,13 +23,91 @@ PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole.value
 KIND_ROLE = PATH_ROLE + 1
 DATE_ROLE = PATH_ROLE + 2
 
+class _CleanDropDelegate(QtWidgets.QStyledItemDelegate):
+    """Evita marcos/indicadores extraños del estilo al pintar filas."""
+
+    def paint(
+        self,
+        painter: QtGui.QPainter,
+        option: QtWidgets.QStyleOptionViewItem,
+        index: QtCore.QModelIndex,
+    ) -> None:
+        opt = QtWidgets.QStyleOptionViewItem(option)
+        # Evita que el foco dibuje un contorno superpuesto sobre la selección.
+        opt.state &= ~QtWidgets.QStyle.StateFlag.State_HasFocus
+        super().paint(painter, opt, index)
+
 
 class PlannerTreeWidget(QtWidgets.QTreeWidget):
     """Tree widget that delegates internal drops to the annual-plan model."""
 
     drop_requested = QtCore.pyqtSignal(object, str, object, int)
 
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._drop_indicator_rect: QtCore.QRect | None = None
+        self._drop_indicator_is_line = False
+        self.setDropIndicatorShown(False)
+        self.setItemDelegate(_CleanDropDelegate(self))
+
+    def dragMoveEvent(self, event) -> None:
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+
+        if item is None:
+            self._drop_indicator_rect = None
+            event.ignore()
+            self.viewport().update()
+            return
+
+        kind = str(item.data(0, KIND_ROLE) or "")
+        rect = self.visualItemRect(item)
+
+        if kind in {"pending_group", "day_group"}:
+            self._drop_indicator_rect = rect
+            self._drop_indicator_is_line = False
+            event.setDropAction(QtCore.Qt.DropAction.MoveAction)
+            event.accept()
+        else:
+            parent = item.parent()
+            if parent is None:
+                self._drop_indicator_rect = None
+                event.ignore()
+                self.viewport().update()
+                return
+            y = rect.top() if pos.y() < rect.center().y() else rect.bottom()
+            self._drop_indicator_rect = QtCore.QRect(rect.left(), y, rect.width(), 2)
+            self._drop_indicator_is_line = True
+            event.setDropAction(QtCore.Qt.DropAction.MoveAction)
+            event.accept()
+
+        self.viewport().update()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._drop_indicator_rect = None
+        self.viewport().update()
+        super().dragLeaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._drop_indicator_rect is None:
+            return
+
+        painter = QtGui.QPainter(self.viewport())
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#4da3ff"), 2))
+
+        if self._drop_indicator_is_line:
+            r = self._drop_indicator_rect
+            painter.drawLine(r.left(), r.top(), r.right(), r.top())
+        else:
+            painter.drawRect(self._drop_indicator_rect.adjusted(1, 1, -1, -1))
+        painter.end()
+
     def dropEvent(self, event) -> None:
+        self._drop_indicator_rect = None
+        self.viewport().update()
+
         selected_paths = []
         for item in self.selectedItems():
             kind = item.data(0, KIND_ROLE)
@@ -41,8 +119,8 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
             event.ignore()
             return
 
-        target_item = self.itemAt(event.position().toPoint())
-        indicator = self.dropIndicatorPosition()
+        pos = event.position().toPoint()
+        target_item = self.itemAt(pos)
 
         if target_item is None:
             target_item = self.topLevelItem(0)
@@ -62,7 +140,8 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
                     event.ignore()
                     return
                 target_index = target_group.indexOfChild(target_item)
-                if indicator == QtWidgets.QAbstractItemView.DropIndicatorPosition.AboveItem:
+                rect = self.visualItemRect(target_item)
+                if pos.y() < rect.center().y():
                     insert_index = target_index
                 else:
                     insert_index = target_index + 1
@@ -87,6 +166,7 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
             target_day,
             insert_index,
         )
+        event.setDropAction(QtCore.Qt.DropAction.MoveAction)
         event.accept()
 
 
@@ -456,7 +536,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.plan_tree.setDragEnabled(True)
         self.plan_tree.setAcceptDrops(True)
         self.plan_tree.viewport().setAcceptDrops(True)
-        self.plan_tree.setDropIndicatorShown(True)
+        # self.plan_tree.setDropIndicatorShown(True)
         self.plan_tree.setDragDropMode(
             QtWidgets.QAbstractItemView.DragDropMode.DragDrop
         )
