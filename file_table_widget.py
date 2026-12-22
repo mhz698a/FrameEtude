@@ -1749,10 +1749,17 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
         matched = report.get("matched", [])
         conflicts = report.get("conflicts", [])
+        detached = report.get("detached", [])
         lines = [
             f"Videos asociados: {len(matched)}",
             f"Conflictos: {len(conflicts)}",
+            f"Fichas recuperadas como ficticias: {len(detached)}",
         ]
+        for item in detached[:8]:
+            lines.append(
+                f"RECUPERADO: {item.get('filename', '')} — "
+                f"ruta anterior: {item.get('previous_path', '')}"
+            )
         for item in matched[:8]:
             lines.append(
                 f"ASOCIADO: {item.get('filename', '')} → "
