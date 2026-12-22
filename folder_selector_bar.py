@@ -56,6 +56,12 @@ class FolderSelectorBar(QtWidgets.QListWidget):
 
     def show_context_menu(self, pos: QtCore.QPoint):
         item = self.itemAt(pos)
+        if item is not None:
+            # A right-click should select and open the folder before showing
+            # its context menu, matching the left-click navigation behavior.
+            self.setCurrentItem(item)
+            self.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
+
         menu = QtWidgets.QMenu(self)
         
         # We need at least one folder in the list to have a parent directory to create a new folder in,
