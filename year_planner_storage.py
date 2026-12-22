@@ -263,12 +263,11 @@ def _decode_code_item(match: re.Match[str]) -> str:
 
 
 def _validate_day(day: str, year: str) -> str:
+    """Validate an ISO calendar date; annual plans may schedule across years."""
     try:
         parsed = date.fromisoformat(day)
     except ValueError as error:
         raise ValueError(f"Fecha inválida en el plan: {day!r}") from error
-    if parsed.year != int(year):
-        raise ValueError(f"La fecha {day} no pertenece al año activo {year}.")
     return parsed.isoformat()
 
 
