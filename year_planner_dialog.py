@@ -479,8 +479,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         if relative_path not in self._virtual_plan_paths:
             return
 
-        item.setBackground(QtGui.QColor("#765A00"))
-        item.setForeground(QtGui.QColor("#FFF1B8"))
+        background = QtGui.QColor("#765A00")
+        foreground = QtGui.QColor("#FFF1B8")
         record = self._virtual_records[relative_path]
         conflict_reason = str(record.get("conflict_reason", "")).strip()
         tooltip = (
@@ -493,7 +493,16 @@ class YearPlannerDialog(QtWidgets.QDialog):
             tooltip += f"Motivo del conflicto: {conflict_reason}"
         else:
             tooltip += "Todavía no existe un archivo físico asociado."
-        item.setToolTip(tooltip)
+
+        if isinstance(item, QtWidgets.QListWidgetItem):
+            item.setBackground(background)
+            item.setForeground(foreground)
+            item.setToolTip(tooltip)
+        else:
+            # QTreeWidgetItem requires the column index for visual properties.
+            item.setBackground(0, background)
+            item.setForeground(0, foreground)
+            item.setToolTip(0, tooltip)
 
     def add_selected(self) -> None:
         selected_paths = [
