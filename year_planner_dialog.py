@@ -2422,11 +2422,43 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 except OSError:
                     pass
 
+    def _wait_for_title_fetches(self) -> None:
+        """Finish pending TITLE reads before producing the exported document."""
+        worker = self._title_fetch_thread
+        if worker is None or not worker.isRunning():
+            QtWidgets.QApplication.processEvents()
+            return
+
+        progress = QtWidgets.QProgressDialog(
+            "Leyendo los títulos de los videos para completar la exportación...",
+            "",
+            0,
+            0,
+            self,
+        )
+        progress.setWindowTitle("Exportar plan")
+        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        progress.setCancelButton(None)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.show()
+
+        try:
+            while worker.isRunning():
+                QtWidgets.QApplication.processEvents()
+                worker.wait(25)
+            QtWidgets.QApplication.processEvents()
+        finally:
+            progress.close()
+            progress.deleteLater()
+
     def copy_text_plan(self) -> None:
         """Copy the export while retaining manual ranges from its companion TXT."""
         target_path = self._default_text_plan_path()
         try:
             manual_ranges = self._load_manual_time_ranges(target_path)
+            self._wait_for_title_fetches()
             content = self._build_text_plan(manual_ranges)
         except (OSError, UnicodeError, ValueError) as error:
             QtWidgets.QMessageBox.warning(
@@ -2453,8 +2485,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
             return
 
         path = Path(target_path)
+        if not path.suffix:
+            path = path.with_suffix(".txt")
         try:
             manual_ranges = self._load_manual_time_ranges(path)
+            self._wait_for_title_fetches()
             content = self._build_text_plan(manual_ranges)
             self._write_text_plan(path, content)
         except (OSError, UnicodeError, ValueError) as error:
