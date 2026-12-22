@@ -689,6 +689,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 color: #eeeeee;
                 background: #383838;
             }
+            QListWidget::item:selected, QTreeWidget::item:selected {
+                background: #245a91;
+                color: #ffffff;
+            }
         """)
 
         self._build_ui()
@@ -1312,9 +1316,33 @@ class YearPlannerDialog(QtWidgets.QDialog):
         worker.finished.connect(worker.deleteLater)
         self._title_fetch_thread = worker
         worker.start()
+        
+    def _is_vocals_entry(self, relative_path: str) -> bool:
+        entry = self._entries.get(relative_path, {})
+        source_folder = str(entry.get("source_folder", "") or "").strip().casefold()
+        return source_folder == "vocals" or source_folder.endswith(". vocals") or "/vocals" in source_folder.replace("\\", "/")
+    
+    def _style_vocals_item(self, item, relative_path: str) -> None:
+        if relative_path in self._virtual_plan_paths:
+            return  # Prioridad visual al estilo de archivo ficticio
+        if not self._is_vocals_entry(relative_path):
+            return
+
+        # Tono oscuro que contrasta bien con tu fondo #171717 y texto #e6e6e6
+        background = QtGui.QColor("#2b1e3d")
+        foreground = QtGui.QColor("#e8d6ff")
+
+        if isinstance(item, QtWidgets.QListWidgetItem):
+            item.setBackground(background)
+            item.setForeground(foreground)
+        else:
+            # QTreeWidgetItem requiere índice de columna
+            item.setBackground(0, background)
+            item.setForeground(0, foreground)
 
     def _style_virtual_item(self, item, relative_path: str) -> None:
         if relative_path not in self._virtual_plan_paths:
+            self._style_vocals_item(item, relative_path)
             return
 
         background = QtGui.QColor("#765A00")
