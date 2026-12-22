@@ -1198,6 +1198,20 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 item.setText(str(updates_by_key[key]))
 
     def _save_row_updates(self, row: int, updates_by_column: dict[int, str]) -> bool:
+        if self._is_virtual_file_row(row):
+            saved = False
+            for column, value in updates_by_column.items():
+                if 0 <= column < self.columnCount():
+                    key = self.COLUMNS[column][1]
+                    if key in ("audio", "duration"):
+                        continue
+                    saved = self._save_virtual_file_cell(
+                        row,
+                        column,
+                        str(value),
+                    ) or saved
+            return saved
+
         path = self._path_for_row(row)
         if not path or not os.path.exists(path):
             return False
@@ -1905,11 +1919,52 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 self.setCurrentCell(index.row(), index.column())
 
                 if self._is_virtual_file_row(index.row()):
+                    virtual_row = index.row()
                     if logical_key not in ("audio", "duration"):
                         menu.addAction(
                             "Editar esta celda",
                             self.edit_current_cell,
                         )
+
+                    if logical_key in ("album", "artist"):
+                        menu.addSeparator()
+                        self._add_season_context_menu(
+                            menu,
+                            virtual_row,
+                            logical_col,
+                            virtual_only=True,
+                        )
+
+                    elif logical_key == "track":
+                        menu.addSeparator()
+                        self._add_virtual_track_context_menu(menu, virtual_row)
+
+                    elif logical_key == "release_date":
+                        menu.addSeparator()
+                        release_menu = menu.addMenu("Obtener fechas del filename")
+                        release_menu.addAction(
+                            "Obtener solo desde este archivo",
+                            lambda r=virtual_row: self._save_release_date_from_filename(r),
+                        )
+
+                    elif logical_key == "disk":
+                        menu.addSeparator()
+                        disk_menu = menu.addMenu(
+                            "Agregar numero de disco/temporada"
+                        )
+                        disk_menu.addAction(
+                            "Aplicar solo a este archivo",
+                            lambda r=virtual_row: self._apply_disk_season_to_row(r),
+                        )
+
+                    elif logical_key == "genre":
+                        menu.addSeparator()
+                        self._add_genre_single_context_menu(
+                            menu,
+                            virtual_row,
+                            logical_col,
+                        )
+
                     menu.addAction(
                         "Buscar video real por nombre...",
                         self.reconcile_virtual_files_now,
@@ -2411,11 +2466,16 @@ class FileTableWidget(QtWidgets.QTableWidget):
         return -1
 
     def _save_release_date_from_filename(self, row: int) -> None:
-        path = self._path_for_row(row)
-        if not path or not os.path.exists(path):
-            return
+        if self._is_virtual_file_row(row):
+            filename_item = self.item(row, self._filename_column())
+            source_name = filename_item.text() if filename_item else ""
+        else:
+            path = self._path_for_row(row)
+            if not path or not os.path.exists(path):
+                return
+            source_name = path
 
-        value = self._release_date_from_filename(path)
+        value = self._release_date_from_filename(source_name)
         if not value:
             return
 
@@ -2605,21 +2665,33 @@ class FileTableWidget(QtWidgets.QTableWidget):
             self._run_metadata_jobs(jobs)
 
 
-    def _add_season_context_menu(self, menu: QtWidgets.QMenu, row: int, column: int) -> None:
+    def _add_season_context_menu(
+        self,
+        menu: QtWidgets.QMenu,
+        row: int,
+        column: int,
+        *,
+        virtual_only: bool = False,
+    ) -> None:
         key = self.COLUMNS[column][1]
         if key not in ("album", "artist"):
             return
 
         season_menu = menu.addMenu("Obtener Temporada/Sp")
         single_menu = season_menu.addMenu("Aplicar solo a este archivo")
-        column_menu = season_menu.addMenu("Aplicar a toda la columna")
+        column_menu = (
+            None
+            if virtual_only
+            else season_menu.addMenu("Aplicar a toda la columna")
+        )
 
         names = self._season_names_for_row(row)
         if not names:
             a1 = single_menu.addAction("Sin valores para este año")
             a1.setEnabled(False)
-            a2 = column_menu.addAction("Sin valores para este año")
-            a2.setEnabled(False)
+            if column_menu is not None:
+                a2 = column_menu.addAction("Sin valores para este año")
+                a2.setEnabled(False)
             return
 
         for name in names:
@@ -2627,10 +2699,46 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 name,
                 lambda _checked=False, col=column, r=row, v=name: self._apply_value_to_column(col, v, only_row=r),
             )
-            column_menu.addAction(
-                name,
-                lambda _checked=False, col=column, v=name: self._apply_value_to_column(col, v),
-            )
+            if column_menu is not None:
+                column_menu.addAction(
+                    name,
+                    lambda _checked=False, col=column, v=name: self._apply_value_to_column(col, v),
+                )
+
+    def _add_virtual_track_context_menu(
+        self,
+        menu: QtWidgets.QMenu,
+        row: int,
+    ) -> None:
+        """Expose row-scoped track actions without bulk-editing physical videos."""
+        total = self.rowCount()
+        if total <= 0:
+            return
+
+        track_menu = menu.addMenu("Track (EpNum)")
+        set_menu = track_menu.addMenu("Establecer numero de pista")
+        used_numbers = self._used_track_numbers(exclude_row=row)
+
+        for start in range(1, total + 1, 10):
+            end = min(start + 9, total)
+            block_menu = set_menu.addMenu(f"{start:02d}-{end:02d}")
+
+            for number in range(start, end + 1):
+                action = block_menu.addAction(f"{number:02d}/{total:02d}")
+                if number in used_numbers:
+                    action.setEnabled(False)
+                    action.setToolTip(
+                        "Este número ya está asignado a otra pista"
+                    )
+                    continue
+                action.triggered.connect(
+                    lambda _checked=False, n=number, r=row: self._set_track_number(r, n)
+                )
+
+        track_menu.addAction(
+            "Revocar numero de pista",
+            lambda _checked=False, r=row: self._revoke_track_number(r),
+        )
 
 
     def _add_genre_single_context_menu(self, menu: QtWidgets.QMenu, row: int, column: int) -> None:
