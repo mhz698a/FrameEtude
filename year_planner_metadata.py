@@ -304,6 +304,31 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                     raise FileNotFoundError(
                         f"No existe el video asociado: {relative_path}"
                     )
+
+                remaining = {
+                    str(key): str(value).strip()
+                    for key, value in metadata.items()
+                    if str(value).strip() and str(key) not in applied_set
+                }
+                if not remaining:
+                    self._persist_state(
+                        record_id,
+                        "applied",
+                        applied_fields,
+                        "",
+                    )
+                    report["applied"].append(
+                        {
+                            "id": record_id,
+                            "filename": filename,
+                            "path": str(path),
+                            "fields": [],
+                            "blocked_fields": [],
+                            "reason": "No había campos definidos pendientes de aplicar.",
+                        }
+                    )
+                    continue
+
                 if path.suffix.lower() not in MP4_METADATA_EXTENSIONS:
                     reason = (
                         f"El formato {path.suffix.lower() or '(sin extensión)'} "
@@ -325,11 +350,6 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                     )
                     continue
 
-                remaining = {
-                    str(key): str(value).strip()
-                    for key, value in metadata.items()
-                    if str(value).strip() and str(key) not in applied_set
-                }
                 normal_updates = {
                     key: value for key, value in remaining.items()
                     if key in COLUMN_TO_ATOM
