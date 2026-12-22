@@ -2561,39 +2561,24 @@ class FileTableWidget(QtWidgets.QTableWidget):
             return
 
         key = self.COLUMNS[column][1]
-        if key in ("audio", "duration"):
+        if key in ("audio", "duration", "filename"):
             return
 
-        jobs = []
+        updates_by_row: dict[int, dict[int, str]] = {}
         for row in range(self.rowCount()):
-            path = self._path_for_row(row)
-            if path and os.path.exists(path):
-                jobs.append(
-                    MetadataSaveJob(
-                        row=row,
-                        path=path,
-                        updates={key: ""},
-                        replace_foreign_comments=False,
-                    )
-                )
+            item = self.item(row, column)
+            if item is None or not item.text().strip():
+                continue
+            updates_by_row[row] = {column: ""}
 
-        if not jobs or not self._confirm_bulk_operation(
+        self._apply_bulk_updates_to_mixed_rows(
+            updates_by_row,
             "Vaciar columna",
-            f"Se eliminarán los valores de la columna '{key}'. Asegúrate de respaldar la información.",
-            len(jobs),
-        ):
-            return
-
-        if key in COMMENT_KEYS:
-            for job in jobs:
-                status, existing_text = comment_status_from_path(job.path)
-                if status == "foreign":
-                    dlg = ForeignCommentDialog(self, existing_text)
-                    if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-                        return
-                    job.replace_foreign_comments = True
-
-        self._run_metadata_jobs(jobs)
+            (
+                f"Se eliminarán únicamente los valores existentes de la "
+                f"columna '{key}'. Las celdas que ya estén vacías se omitirán."
+            ),
+        )
 
     def _genre_column(self) -> int:
         for index, (_, key) in enumerate(self.COLUMNS):
