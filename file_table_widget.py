@@ -709,6 +709,13 @@ class FileTableWidget(QtWidgets.QTableWidget):
             thread.wait()
 
         self._active_folder_scan = None
+
+        virtual_metadata_thread = self._virtual_metadata_apply_thread
+        if virtual_metadata_thread is not None and virtual_metadata_thread.isRunning():
+            virtual_metadata_thread.requestInterruption()
+            virtual_metadata_thread.wait()
+        self._virtual_metadata_apply_thread = None
+
         audio_threads = tuple(self._audio_threads)
         for audio_thread in audio_threads:
             if audio_thread.isRunning():
