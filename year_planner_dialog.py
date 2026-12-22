@@ -4,6 +4,11 @@ from pathlib import Path
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+try:
+    from mutagen.mp4 import MP4
+except Exception:
+    MP4 = None
+
 from duration_async_lib import DurationFetchJob, DurationFetchThread
 from year_planner_inventory import InventoryEntry, scan_year_inventory
 from year_planner_storage import (
@@ -22,6 +27,70 @@ from year_planner_metadata import (
 PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole.value
 KIND_ROLE = PATH_ROLE + 1
 DATE_ROLE = PATH_ROLE + 2
+AVAILABLE_FILES_MIME = "application/x-frameetude-planner-available-files"
+
+
+class PlannerTitleFetchThread(QtCore.QThread):
+    """Read MP4 TITLE tags without blocking the planner interface."""
+
+    title_ready = QtCore.pyqtSignal(str, str)
+
+    def __init__(self, jobs: list[tuple[str, str]], parent=None):
+        super().__init__(parent)
+        self.jobs = list(jobs)
+
+    def run(self) -> None:
+        if MP4 is None:
+            for relative_path, _path in self.jobs:
+                if self.isInterruptionRequested():
+                    break
+                self.title_ready.emit(relative_path, "")
+            return
+
+        for relative_path, path in self.jobs:
+            if self.isInterruptionRequested():
+                break
+
+            title = ""
+            try:
+                tags = MP4(path)
+                value = (tags.tags or {}).get("©nam", "")
+                if isinstance(value, (list, tuple)):
+                    value = value[0] if value else ""
+                if isinstance(value, bytes):
+                    title = value.decode("utf-8", "replace").strip()
+                else:
+                    title = str(value or "").replace("\\r", " ").replace("\\n", " ").strip()
+            except Exception:
+                title = ""
+
+            self.title_ready.emit(relative_path, title)
+
+
+class PlannerAvailableListWidget(QtWidgets.QListWidget):
+    """Drag source that exports planner paths without deleting list rows."""
+
+    def startDrag(self, supportedActions) -> None:
+        paths = [
+            str(item.data(PATH_ROLE))
+            for item in self.selectedItems()
+            if item.data(PATH_ROLE)
+        ]
+        if not paths:
+            return
+
+        mime_data = QtCore.QMimeData()
+        mime_data.setData(
+            AVAILABLE_FILES_MIME,
+            QtCore.QByteArray("\\n".join(paths).encode("utf-8")),
+        )
+        drag = QtGui.QDrag(self)
+        drag.setMimeData(mime_data)
+        drag.exec(
+            QtCore.Qt.DropAction.MoveAction,
+            QtCore.Qt.DropAction.MoveAction,
+        )
+
 
 class _CleanDropDelegate(QtWidgets.QStyledItemDelegate):
     """Evita marcos/indicadores extraños del estilo y mantiene altura uniforme."""
@@ -50,24 +119,25 @@ class _CleanDropDelegate(QtWidgets.QStyledItemDelegate):
 
 
 class PlannerTreeWidget(QtWidgets.QTreeWidget):
-    """Tree widget that delegates internal drops to the annual-plan model."""
+    """Tree widget that delegates planner drops and scrolls while dragging."""
 
     drop_requested = QtCore.pyqtSignal(object, str, object, int)
+    available_drop_requested = QtCore.pyqtSignal(object, str, object, int)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._drop_indicator_rect: QtCore.QRect | None = None
         self._drop_indicator_is_line = False
+        self._last_drag_pos = QtCore.QPoint()
+        self._auto_scroll_direction = 0
+        self._auto_scroll_timer = QtCore.QTimer(self)
+        self._auto_scroll_timer.setInterval(45)
+        self._auto_scroll_timer.timeout.connect(self._auto_scroll_tick)
         self.setDropIndicatorShown(False)
         self.setItemDelegate(_CleanDropDelegate(self))
 
     def startDrag(self, supportedActions) -> None:
-        """Start a move drag without Qt's automatic post-drop source removal.
-
-        The planner updates its own path lists and rebuilds the tree in
-        _move_paths_to_group. QAbstractItemView.startDrag would otherwise
-        remove the source indexes again after the MoveAction completes.
-        """
+        """Avoid Qt's automatic source removal after the planner moves rows."""
         indexes = self.selectedIndexes()
         if not indexes:
             return
@@ -83,15 +153,71 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
             QtCore.Qt.DropAction.MoveAction,
         )
 
-    def dragMoveEvent(self, event) -> None:
-        pos = event.position().toPoint()
-        item = self.itemAt(pos)
+    def _supports_planner_drag(self, event) -> bool:
+        mime_data = event.mimeData()
+        return (
+            event.source() is self
+            or mime_data.hasFormat(AVAILABLE_FILES_MIME)
+        )
 
-        if item is None:
-            self._drop_indicator_rect = None
+    def dragEnterEvent(self, event) -> None:
+        if not self._supports_planner_drag(event):
             event.ignore()
-            self.viewport().update()
             return
+        event.setDropAction(QtCore.Qt.DropAction.MoveAction)
+        event.accept()
+
+    def _update_auto_scroll(self, pos: QtCore.QPoint) -> None:
+        viewport_height = self.viewport().height()
+        edge_margin = min(52, max(28, viewport_height // 8))
+        if pos.y() <= edge_margin:
+            direction = -1
+        elif pos.y() >= viewport_height - edge_margin:
+            direction = 1
+        else:
+            direction = 0
+
+        self._auto_scroll_direction = direction
+        if direction and not self._auto_scroll_timer.isActive():
+            self._auto_scroll_timer.start()
+        elif not direction:
+            self._auto_scroll_timer.stop()
+
+    def _auto_scroll_tick(self) -> None:
+        if not self._auto_scroll_direction:
+            self._auto_scroll_timer.stop()
+            return
+
+        scrollbar = self.verticalScrollBar()
+        previous = scrollbar.value()
+        step = max(1, scrollbar.singleStep())
+        scrollbar.setValue(previous + self._auto_scroll_direction * step)
+        if scrollbar.value() == previous:
+            self._auto_scroll_timer.stop()
+            return
+
+        self._update_drop_indicator(self._last_drag_pos)
+
+    def _update_drop_indicator(self, pos: QtCore.QPoint) -> bool:
+        item = self.itemAt(pos)
+        if item is None:
+            top_count = self.topLevelItemCount()
+            if not top_count:
+                self._drop_indicator_rect = None
+                self.viewport().update()
+                return False
+
+            first_group = self.topLevelItem(0)
+            last_group = self.topLevelItem(top_count - 1)
+            group = (
+                first_group
+                if pos.y() < self.visualItemRect(first_group).center().y()
+                else last_group
+            )
+            self._drop_indicator_rect = self.visualItemRect(group)
+            self._drop_indicator_is_line = False
+            self.viewport().update()
+            return True
 
         kind = str(item.data(0, KIND_ROLE) or "")
         rect = self.visualItemRect(item)
@@ -99,24 +225,36 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
         if kind in {"pending_group", "day_group"}:
             self._drop_indicator_rect = rect
             self._drop_indicator_is_line = False
-            event.setDropAction(QtCore.Qt.DropAction.MoveAction)
-            event.accept()
         else:
             parent = item.parent()
             if parent is None:
                 self._drop_indicator_rect = None
-                event.ignore()
                 self.viewport().update()
-                return
+                return False
             y = rect.top() if pos.y() < rect.center().y() else rect.bottom()
-            self._drop_indicator_rect = QtCore.QRect(rect.left(), y, rect.width(), 2)
+            self._drop_indicator_rect = QtCore.QRect(
+                rect.left(), y, rect.width(), 2
+            )
             self._drop_indicator_is_line = True
-            event.setDropAction(QtCore.Qt.DropAction.MoveAction)
-            event.accept()
 
         self.viewport().update()
+        return True
+
+    def dragMoveEvent(self, event) -> None:
+        if not self._supports_planner_drag(event):
+            event.ignore()
+            return
+
+        pos = event.position().toPoint()
+        self._last_drag_pos = pos
+        self._update_auto_scroll(pos)
+        self._update_drop_indicator(pos)
+        event.setDropAction(QtCore.Qt.DropAction.MoveAction)
+        event.accept()
 
     def dragLeaveEvent(self, event) -> None:
+        self._auto_scroll_timer.stop()
+        self._auto_scroll_direction = 0
         self._drop_indicator_rect = None
         self.viewport().update()
         super().dragLeaveEvent(event)
@@ -131,36 +269,26 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
         painter.setPen(QtGui.QPen(QtGui.QColor("#4da3ff"), 2))
 
         if self._drop_indicator_is_line:
-            r = self._drop_indicator_rect
-            painter.drawLine(r.left(), r.top(), r.right(), r.top())
+            rect = self._drop_indicator_rect
+            painter.drawLine(rect.left(), rect.top(), rect.right(), rect.top())
         else:
             painter.drawRect(self._drop_indicator_rect.adjusted(1, 1, -1, -1))
         painter.end()
 
-    def dropEvent(self, event) -> None:
-        self._drop_indicator_rect = None
-        self.viewport().update()
-
-        selected_paths = []
-        for item in self.selectedItems():
-            kind = item.data(0, KIND_ROLE)
-            relative_path = item.data(0, PATH_ROLE)
-            if kind in {"pending", "scheduled"} and relative_path:
-                selected_paths.append(str(relative_path))
-
-        if not selected_paths:
-            event.ignore()
-            return
-
-        pos = event.position().toPoint()
+    def _drop_destination(
+        self,
+        pos: QtCore.QPoint,
+    ) -> tuple[str, str | None, int] | None:
         target_item = self.itemAt(pos)
-
         if target_item is None:
-            target_item = self.topLevelItem(0)
-            if target_item is None:
-                event.ignore()
-                return
-            target_group = target_item
+            count = self.topLevelItemCount()
+            if not count:
+                return None
+            target_group = (
+                self.topLevelItem(0)
+                if pos.y() < self.visualItemRect(self.topLevelItem(0)).center().y()
+                else self.topLevelItem(count - 1)
+            )
             insert_index = target_group.childCount()
         else:
             target_kind = str(target_item.data(0, KIND_ROLE) or "")
@@ -170,35 +298,78 @@ class PlannerTreeWidget(QtWidgets.QTreeWidget):
             else:
                 target_group = target_item.parent()
                 if target_group is None:
-                    event.ignore()
-                    return
+                    return None
                 target_index = target_group.indexOfChild(target_item)
                 rect = self.visualItemRect(target_item)
-                if pos.y() < rect.center().y():
-                    insert_index = target_index
-                else:
-                    insert_index = target_index + 1
+                insert_index = (
+                    target_index
+                    if pos.y() < rect.center().y()
+                    else target_index + 1
+                )
 
         group_kind = str(target_group.data(0, KIND_ROLE) or "")
         if group_kind == "pending_group":
-            target_kind = "pending"
-            target_day = None
-        elif group_kind == "day_group":
-            target_kind = "scheduled"
+            return "pending", None, insert_index
+        if group_kind == "day_group":
             target_day = str(target_group.data(0, DATE_ROLE) or "")
-            if not target_day:
-                event.ignore()
-                return
-        else:
+            if target_day:
+                return "scheduled", target_day, insert_index
+        return None
+
+    def dropEvent(self, event) -> None:
+        self._auto_scroll_timer.stop()
+        self._auto_scroll_direction = 0
+        self._drop_indicator_rect = None
+        self.viewport().update()
+
+        if not self._supports_planner_drag(event):
             event.ignore()
             return
 
-        self.drop_requested.emit(
-            selected_paths,
-            target_kind,
-            target_day,
-            insert_index,
-        )
+        destination = self._drop_destination(event.position().toPoint())
+        if destination is None:
+            event.ignore()
+            return
+
+        target_kind, target_day, insert_index = destination
+        mime_data = event.mimeData()
+        if mime_data.hasFormat(AVAILABLE_FILES_MIME):
+            try:
+                payload = bytes(mime_data.data(AVAILABLE_FILES_MIME))
+                paths = [
+                    line.strip()
+                    for line in payload.decode("utf-8").splitlines()
+                    if line.strip()
+                ]
+            except (UnicodeDecodeError, ValueError):
+                event.ignore()
+                return
+            if not paths:
+                event.ignore()
+                return
+            self.available_drop_requested.emit(
+                paths,
+                target_kind,
+                target_day,
+                insert_index,
+            )
+        else:
+            selected_paths = []
+            for item in self.selectedItems():
+                kind = item.data(0, KIND_ROLE)
+                relative_path = item.data(0, PATH_ROLE)
+                if kind in {"pending", "scheduled"} and relative_path:
+                    selected_paths.append(str(relative_path))
+            if not selected_paths:
+                event.ignore()
+                return
+            self.drop_requested.emit(
+                selected_paths,
+                target_kind,
+                target_day,
+                insert_index,
+            )
+
         event.setDropAction(QtCore.Qt.DropAction.MoveAction)
         event.accept()
 
@@ -420,6 +591,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.year = str(year)
         self.master_path = ""
         self._entries: dict[str, InventoryEntry] = {}
+        self._title_cache: dict[str, str] = {}
+        self._title_requested: set[str] = set()
+        self._title_fetch_thread: PlannerTitleFetchThread | None = None
         self._virtual_records: dict[str, dict[str, object]] = {}
         self._virtual_plan_paths: set[str] = set()
         self._pending_paths: list[str] = []
@@ -524,7 +698,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         available_header.addWidget(self.copy_available_button)
         available_column.addLayout(available_header)
 
-        self.available_list = QtWidgets.QListWidget()
+        self.available_list = PlannerAvailableListWidget()
+        self.available_list.setDragEnabled(True)
         self.available_list.setSelectionMode(
             QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
         )
@@ -574,6 +749,9 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.plan_tree.setDragDropOverwriteMode(False)
         self.plan_tree.setAutoExpandDelay(700)
         self.plan_tree.drop_requested.connect(self._handle_plan_drop)
+        self.plan_tree.available_drop_requested.connect(
+            self._handle_available_drop
+        )
         self.plan_tree.itemSelectionChanged.connect(self._update_buttons)
         plan_column.addWidget(self.plan_tree, 1)
 
@@ -754,6 +932,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         if self._plan_load_error:
             return
 
+        self._start_title_fetches()
+
         missing_note = (
             f" Hay {len(self._missing_paths)} referencias guardadas cuyos "
             "archivos ya no aparecen en el inventario; se conservarán al guardar."
@@ -926,6 +1106,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             f'{entry["filename"]}   '
             f'[{entry["source_folder"] or "master"}]'
         )
+
         if relative_path in self._virtual_plan_paths:
             record = self._virtual_records[relative_path]
             marker = (
@@ -933,10 +1114,92 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 if record.get("status") == "conflict"
                 else "[FICTICIO]"
             )
+            metadata = record.get("metadata", {})
+            title = (
+                str(metadata.get("title", "") or "").replace("\\r", " ").replace("\\n", " ").strip()
+                if isinstance(metadata, dict)
+                else ""
+            )
             label = f"{marker} {label}"
+            title_text = title or "(sin valor)"
         elif relative_path in self._missing_paths:
             label = f"[Fuera del inventario] {label}"
-        return label
+            title_text = "(no disponible)"
+        elif relative_path in self._title_cache:
+            title_text = self._title_cache[relative_path] or "(sin valor)"
+        elif relative_path in self._title_requested:
+            title_text = "(leyendo...)"
+        else:
+            title_text = "(no disponible)"
+
+        return f"{label}   ·   TITLE: {title_text}"
+
+    def _refresh_entry_label(self, relative_path: str) -> None:
+        label = self._entry_label(relative_path)
+        for index in range(self.available_list.count()):
+            item = self.available_list.item(index)
+            if str(item.data(PATH_ROLE) or "") == relative_path:
+                item.setText(label)
+
+        for group_index in range(self.plan_tree.topLevelItemCount()):
+            group = self.plan_tree.topLevelItem(group_index)
+            for child_index in range(group.childCount()):
+                child = group.child(child_index)
+                if str(child.data(0, PATH_ROLE) or "") == relative_path:
+                    child.setText(0, label)
+
+    @QtCore.pyqtSlot(str, str)
+    def _on_title_ready(self, relative_path: str, title: str) -> None:
+        self._title_cache[relative_path] = str(title or "").replace("\\r", " ").replace("\\n", " ").strip()
+        self._refresh_entry_label(relative_path)
+
+    def _on_title_fetch_finished(self, worker: PlannerTitleFetchThread) -> None:
+        if self._title_fetch_thread is worker:
+            self._title_fetch_thread = None
+
+    def _start_title_fetches(self) -> None:
+        if MP4 is None or (
+            self._title_fetch_thread is not None
+            and self._title_fetch_thread.isRunning()
+        ):
+            return
+
+        jobs: list[tuple[str, str]] = []
+        for relative_path, entry in self._entries.items():
+            if (
+                relative_path in self._virtual_plan_paths
+                or relative_path in self._missing_paths
+                or relative_path in self._title_requested
+            ):
+                continue
+
+            self._title_requested.add(relative_path)
+            extension = str(entry.get("extension", "")).lower()
+            if extension not in {".mp4", ".m4v"}:
+                self._title_cache[relative_path] = ""
+                continue
+
+            candidate = str(entry.get("path", "") or "")
+            if not candidate:
+                candidate = str(Path(self.master_path) / relative_path)
+            if Path(candidate).is_file():
+                jobs.append((relative_path, candidate))
+            else:
+                self._title_cache[relative_path] = ""
+
+        if not jobs:
+            for relative_path in self._title_requested:
+                self._refresh_entry_label(relative_path)
+            return
+
+        worker = PlannerTitleFetchThread(jobs, self)
+        worker.title_ready.connect(self._on_title_ready)
+        worker.finished.connect(
+            lambda current=worker: self._on_title_fetch_finished(current)
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._title_fetch_thread = worker
+        worker.start()
 
     def _style_virtual_item(self, item, relative_path: str) -> None:
         if relative_path not in self._virtual_plan_paths:
@@ -1334,6 +1597,40 @@ class YearPlannerDialog(QtWidgets.QDialog):
     ) -> None:
         self._move_paths_to_group(
             list(relative_paths),
+            target_kind,
+            target_day,
+            target_index,
+        )
+
+    def _handle_available_drop(
+        self,
+        relative_paths: list[str],
+        target_kind: str,
+        target_day: str | None,
+        target_index: int,
+    ) -> None:
+        """Add available entries to the plan at the dragged destination."""
+        planned = set(self._pending_paths)
+        for paths in self._scheduled_paths.values():
+            planned.update(paths)
+
+        moving = list(dict.fromkeys(
+            path
+            for path in relative_paths
+            if path in self._entries
+            and path not in planned
+            and path not in self._missing_paths
+        ))
+        if not moving or target_kind not in {"pending", "scheduled"}:
+            return
+        if target_kind == "scheduled" and not target_day:
+            return
+
+        # Reuse the shared move routine so target indexes, ordering and
+        # duration/group refreshes behave exactly like internal plan moves.
+        self._pending_paths.extend(moving)
+        self._move_paths_to_group(
+            moving,
             target_kind,
             target_day,
             target_index,
@@ -2011,6 +2308,12 @@ class YearPlannerDialog(QtWidgets.QDialog):
         return True
 
     def closeEvent(self, event) -> None:
+        title_thread = self._title_fetch_thread
+        if title_thread is not None and title_thread.isRunning():
+            title_thread.requestInterruption()
+            title_thread.wait()
+        self._title_fetch_thread = None
+
         duration_threads = tuple(self._duration_threads)
         for duration_thread in duration_threads:
             if duration_thread.isRunning():
