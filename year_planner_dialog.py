@@ -1218,7 +1218,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
         item_index = current_paths.index(relative_path)
         target_index = item_index + offset
         if 0 <= target_index < len(current_paths):
-            return kind, day, target_index
+            # _move_paths_to_group receives an index in the original list and
+            # subtracts items removed before that index. For a downward move,
+            # insert after the next row, so account for that row here.
+            insert_index = item_index - 1 if offset < 0 else item_index + 2
+            return kind, day, insert_index
 
         target_group_index = group_index + offset
         if not 0 <= target_group_index < len(groups):
