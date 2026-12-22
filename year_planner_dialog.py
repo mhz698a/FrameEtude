@@ -97,6 +97,7 @@ class PlannerDateDialog(QtWidgets.QDialog):
         self,
         selected_date: QtCore.QDate,
         parent=None,
+        accept_on_activate: bool = True,
     ):
         super().__init__(parent)
         self.setWindowTitle("Seleccionar fecha")
@@ -130,7 +131,8 @@ class PlannerDateDialog(QtWidgets.QDialog):
         initial = self.calendar.selectedDate()
         self.calendar.setCurrentPage(initial.year(), initial.month())
         self.calendar.currentPageChanged.connect(self._sync_page_selectors)
-        self.calendar.activated.connect(lambda _date: self.accept())
+        if accept_on_activate:
+            self.calendar.activated.connect(lambda _date: self.accept())
         layout.addWidget(self.calendar)
 
         self.month_combo.currentIndexChanged.connect(self._update_calendar_page)
@@ -191,7 +193,11 @@ class PlannerDateRegenerationDialog(PlannerDateDialog):
     )
 
     def __init__(self, selected_date: QtCore.QDate, parent=None):
-        super().__init__(selected_date, parent)
+        super().__init__(
+            selected_date,
+            parent,
+            accept_on_activate=False,
+        )
         self.setWindowTitle("Regenerar fecha base")
         self.setMinimumWidth(460)
 
@@ -280,7 +286,8 @@ class PlannerDateRegenerationDialog(PlannerDateDialog):
                 entry.data(QtCore.Qt.ItemDataRole.UserRole)
             ),
         )
-        self.custom_dates_list.addItems(ordered)
+        for ordered_item in ordered:
+            self.custom_dates_list.addItem(ordered_item)
 
     def _remove_custom_dates(self) -> None:
         for item in self.custom_dates_list.selectedItems():
