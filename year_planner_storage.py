@@ -839,6 +839,39 @@ def _reconcile_virtual_file_records_locked(
         markdown = f"# The Year {year_text}\n"
 
     records = parse_virtual_files_section(markdown, year_text)
+
+    def discard_virtual_duration_estimate(record: VirtualFileRecord) -> bool:
+        metadata = dict(record.get("metadata", {}))
+        if "duration" not in metadata:
+            return False
+
+        metadata.pop("duration", None)
+        record["metadata"] = metadata
+        record["metadata_applied_fields"] = [
+            key
+            for key in record.get("metadata_applied_fields", [])
+            if key != "duration"
+        ]
+
+        # Older builds could mark a duration-only record unsupported because
+        # estimated duration is display data, not an MP4 metadata atom.
+        if (
+            record.get("metadata_status") == "unsupported"
+            and str(record.get("metadata_error", "")).startswith(
+                "Campos sin soporte para escritura MP4:"
+            )
+        ):
+            unsupported = {
+                value.strip()
+                for value in str(record.get("metadata_error", "")).split(":", 1)[-1].split(",")
+                if value.strip()
+            }
+            if unsupported <= {"duration"}:
+                record["metadata_status"] = "pending"
+                record["metadata_error"] = ""
+
+        return True
+
     if not records:
         return {
             "year": year_text,
@@ -883,6 +916,8 @@ def _reconcile_virtual_file_records_locked(
             current_path is not None
             and current_filename.casefold() == record["filename"].casefold()
         ):
+            if discard_virtual_duration_estimate(record):
+                records_changed = True
             continue
 
         virtual_path = virtual_plan_path(record["id"])
@@ -1006,6 +1041,7 @@ def _reconcile_virtual_file_records_locked(
                 }
             )
         elif candidate_path:
+            duration_estimate_removed = discard_virtual_duration_estimate(record)
             record["status"] = "matched"
             record["matched_path"] = candidate_path
             record["conflict_reason"] = ""
@@ -1047,6 +1083,11 @@ def _reconcile_virtual_file_records_locked(
             record["status"] != previous_status
             or record["matched_path"] != previous_path
             or record["conflict_reason"] != previous_reason
+            or (
+                candidate_path
+                and not reason
+                and duration_estimate_removed
+            )
         ):
             records_changed = True
 
