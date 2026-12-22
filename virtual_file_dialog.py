@@ -31,10 +31,12 @@ class VirtualFileDialog(QtWidgets.QDialog):
         self,
         year: str,
         relative_folder: str = "",
+        last_filename_base: str = "",
         parent=None,
     ):
         super().__init__(parent)
         self.year = str(year)
+        self.last_filename_base = str(last_filename_base or "").strip()
         self._record: VirtualFileRecord | None = None
         self._metadata_edits: dict[str, QtWidgets.QLineEdit] = {}
 
@@ -60,7 +62,33 @@ class VirtualFileDialog(QtWidgets.QDialog):
         self.filename_edit = QtWidgets.QLineEdit()
         self.filename_edit.setPlaceholderText("Ejemplo: Episode 01.mp4")
         self.filename_edit.setClearButtonEnabled(True)
-        identity_form.addRow("Nombre de archivo:", self.filename_edit)
+
+        filename_row = QtWidgets.QHBoxLayout()
+        filename_row.setSpacing(6)
+        filename_row.addWidget(self.filename_edit, 1)
+
+        self.use_last_file_button = QtWidgets.QPushButton(
+            "Usar último como base"
+        )
+        self.use_last_file_button.setEnabled(bool(self.last_filename_base))
+        self.use_last_file_button.setToolTip(
+            "Usar el nombre sin extensión del último video de la carpeta relativa activa."
+        )
+        self.use_last_file_button.clicked.connect(
+            self._use_last_filename_as_base
+        )
+        filename_row.addWidget(self.use_last_file_button)
+
+        self.add_date_button = QtWidgets.QPushButton("Añadir fecha")
+        self.add_date_button.setToolTip(
+            "Añadir la fecha actual (yyyy-mm-dd) y asegurar la extensión .mp4."
+        )
+        self.add_date_button.clicked.connect(
+            self._append_current_date_to_filename
+        )
+        filename_row.addWidget(self.add_date_button)
+
+        identity_form.addRow("Nombre de archivo:", filename_row)
 
         self.folder_edit = QtWidgets.QLineEdit(relative_folder)
         self.folder_edit.setPlaceholderText(
@@ -116,6 +144,41 @@ class VirtualFileDialog(QtWidgets.QDialog):
         root.addWidget(buttons)
 
         self.filename_edit.setFocus()
+
+    def _use_last_filename_as_base(self) -> None:
+        """Copy the final real video's filename stem from the active folder."""
+        if not self.last_filename_base:
+            return
+        self.filename_edit.setText(self.last_filename_base)
+        self.filename_edit.setFocus()
+        self.filename_edit.setCursorPosition(len(self.last_filename_base))
+
+    def _append_current_date_to_filename(self) -> None:
+        """Append today's ISO date and ensure a single .mp4 suffix."""
+        filename = self.filename_edit.text().strip()
+        if not filename:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Añadir fecha",
+                "Escribe primero un nombre de archivo.",
+            )
+            self.filename_edit.setFocus()
+            return
+
+        extension = ""
+        if filename.casefold().endswith(".mp4"):
+            filename, extension = filename[:-4], filename[-4:]
+        else:
+            extension = ".mp4"
+
+        current_date = QtCore.QDate.currentDate().toString("yyyy-MM-dd")
+        base = filename.rstrip()
+        if not base.endswith(current_date):
+            base = f"{base} {current_date}".strip()
+
+        self.filename_edit.setText(f"{base}{extension}")
+        self.filename_edit.setFocus()
+        self.filename_edit.setCursorPosition(len(self.filename_edit.text()))
 
     def virtual_file_record(self) -> VirtualFileRecord:
         if self._record is None:
