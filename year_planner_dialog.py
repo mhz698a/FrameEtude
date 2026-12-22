@@ -325,6 +325,8 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.plan_tree.setDefaultDropAction(
             QtCore.Qt.DropAction.MoveAction
         )
+        self.plan_tree.setDragDropOverwriteMode(False)
+        self.plan_tree.setAutoExpandDelay(700)
         self.plan_tree.drop_requested.connect(self._handle_plan_drop)
         self.plan_tree.itemSelectionChanged.connect(self._update_buttons)
         plan_column.addWidget(self.plan_tree, 1)
@@ -1010,6 +1012,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
             )
             item.setData(0, PATH_ROLE, relative_path)
             item.setData(0, KIND_ROLE, "pending")
+            item.setFlags(
+                (item.flags() | QtCore.Qt.ItemFlag.ItemIsDragEnabled)
+                & ~QtCore.Qt.ItemFlag.ItemIsDropEnabled
+            )
             item.setToolTip(0, relative_path)
             self._style_virtual_item(item, relative_path)
             pending_group.addChild(item)
@@ -1040,6 +1046,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 )
                 item.setData(0, PATH_ROLE, relative_path)
                 item.setData(0, KIND_ROLE, "scheduled")
+                item.setFlags(
+                    (item.flags() | QtCore.Qt.ItemFlag.ItemIsDragEnabled)
+                    & ~QtCore.Qt.ItemFlag.ItemIsDropEnabled
+                )
                 item.setData(0, DATE_ROLE, day)
                 item.setToolTip(0, f"{day}\n{relative_path}")
                 self._style_virtual_item(item, relative_path)
