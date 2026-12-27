@@ -719,6 +719,12 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 master_path,
                 [target],
             )
+        elif key == "filename":
+            self._virtual_reconcile_attempted_years.discard(year)
+            self._maybe_start_virtual_reconciliation(
+                self._folder_load_generation,
+                self._current_folder,
+            )
         return True
 
     def _edit_virtual_file_cell(
@@ -1710,6 +1716,11 @@ class FileTableWidget(QtWidgets.QTableWidget):
             )
             self._sync_scrollbars()
             self.row_count_changed.emit(self.rowCount())
+            self._virtual_reconcile_attempted_years.discard(year)
+            self._maybe_start_virtual_reconciliation(
+                self._folder_load_generation,
+                self._current_folder,
+            )
 
             QtWidgets.QMessageBox.information(
                 self,
