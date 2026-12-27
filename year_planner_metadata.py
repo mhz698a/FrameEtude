@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import tempfile
 import threading
 import traceback
 from pathlib import Path, PurePosixPath
@@ -14,10 +12,13 @@ from metadata_edit_lib import (
     COLUMN_TO_ATOM,
     COMMENT_KEYS,
     comment_status_from_path,
+    is_valid_mp4_pair_value,
     save_mp4_updates,
 )
+from year_planner_inventory import scan_year_inventory
 from year_planner_storage import (
     load_virtual_files,
+    reconcile_virtual_file_records,
     update_virtual_file_application_state,
     virtual_file_id_from_plan_path,
 )
@@ -108,43 +109,68 @@ def _stored_text(payload: dict[str, object], key: str) -> str:
     return str(value).strip()
 
 
-def _save_mp4_updates_transactionally(
-    path: str,
-    updates: dict[str, object],
-) -> str:
-    """
-    Apply metadata to a same-directory copy and atomically replace the source.
+class VirtualFileReconcileThread(QtCore.QThread):
+    """Scan one annual master and reconcile virtual-file links off the UI thread."""
 
-    A Mutagen write failure therefore leaves the original video untouched.
-    """
-    source = Path(path).expanduser().resolve()
-    if not source.is_file():
-        raise FileNotFoundError(source)
+    progress = QtCore.pyqtSignal(str)
+    completed = QtCore.pyqtSignal(object)
 
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{source.stem}.frameetude-",
-        suffix=source.suffix,
-        dir=source.parent,
-    )
-    os.close(descriptor)
-    temporary = Path(temporary_name)
+    def __init__(
+        self,
+        year: str,
+        master_path: str,
+        base_root: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.year = str(year)
+        self.master_path = str(Path(master_path).expanduser().resolve())
+        self.base_root = str(Path(base_root).expanduser().resolve())
 
-    try:
-        shutil.copy2(source, temporary)
-        saved_path = Path(save_mp4_updates(str(temporary), updates)).resolve()
-        if os.path.normcase(str(saved_path)) != os.path.normcase(str(temporary.resolve())):
-            raise RuntimeError(
-                "La escritura temporal intentó cambiar el nombre del video. "
-                "Se canceló el reemplazo del original."
-            )
-
-        os.replace(temporary, source)
-        return str(source)
-    finally:
+    def run(self) -> None:
         try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+            self.progress.emit("Leyendo el inventario anual...")
+            inventory = scan_year_inventory(
+                self.year,
+                base_root=self.base_root,
+            )
+            scanned_master = str(
+                Path(inventory["master_path"]).expanduser().resolve()
+            )
+            if os.path.normcase(scanned_master) != os.path.normcase(self.master_path):
+                raise RuntimeError(
+                    "El inventario resolvió otra carpeta master. "
+                    "No se modificó The_Year."
+                )
+
+            self.progress.emit("Comprobando asociaciones de archivos ficticios...")
+            report = reconcile_virtual_file_records(
+                self.year,
+                inventory["files"],
+                master_path=self.master_path,
+            )
+            stored = load_virtual_files(
+                self.year,
+                master_path=self.master_path,
+            )
+            self.completed.emit(
+                {
+                    "ok": True,
+                    "report": report,
+                    "records": stored["virtual_files"],
+                    "inventory_count": len(inventory["files"]),
+                    "master_path": self.master_path,
+                }
+            )
+        except Exception as error:
+            self.completed.emit(
+                {
+                    "ok": False,
+                    "error": str(error),
+                    "traceback": traceback.format_exc(),
+                    "master_path": self.master_path,
+                }
+            )
 
 
 class VirtualFileMetadataApplyThread(QtCore.QThread):
@@ -393,28 +419,51 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         if key in comment_field_keys
                     }
 
-                    blocked_comment_fields: list[str] = []
+                    blocked_fields: list[str] = []
+                    invalid_pair_fields = sorted(
+                        key
+                        for key in ("track", "disk")
+                        if key in normal_updates
+                        and not is_valid_mp4_pair_value(normal_updates[key])
+                    )
+                    for key in invalid_pair_fields:
+                        normal_updates.pop(key, None)
+                    blocked_fields.extend(invalid_pair_fields)
+
                     if comment_updates:
                         comment_status, _raw_comment = comment_status_from_path(
                             str(path)
                         )
                         if comment_status == "foreign":
-                            blocked_comment_fields = sorted(comment_updates)
+                            blocked_fields.extend(sorted(comment_updates))
                             comment_updates = {}
 
                     updates = {**normal_updates, **comment_updates}
                     if updates:
-                        _save_mp4_updates_transactionally(str(path), updates)
+                        # Use FrameEtude's existing metadata writer directly.
+                        # A second full-sized copy of every video made metadata
+                        # recovery unnecessarily slow, especially for large files.
+                        save_mp4_updates(str(path), updates)
                         applied_fields = list(
                             dict.fromkeys(applied_fields + sorted(updates))
                         )
 
-                    if blocked_comment_fields:
-                        reason = (
-                            "Se conservaron los comentarios ajenos a FrameEtude. "
-                            "Campos de comentarios pendientes: "
-                            + ", ".join(blocked_comment_fields)
-                        )
+                    if blocked_fields:
+                        reason_parts = []
+                        if invalid_pair_fields:
+                            reason_parts.append(
+                                "Valores inválidos para: "
+                                + ", ".join(invalid_pair_fields)
+                                + ". Corrige esos campos en la ficha ficticia."
+                            )
+                        if comment_updates == {} and any(
+                            key not in invalid_pair_fields
+                            for key in blocked_fields
+                        ):
+                            reason_parts.append(
+                                "Se conservaron los comentarios ajenos a FrameEtude."
+                            )
+                        reason = " ".join(reason_parts)
                         next_status = "partial" if applied_fields else "blocked"
                         report_key = next_status
                     else:
