@@ -23,7 +23,10 @@ from year_planner_storage import (
     save_virtual_files,
 )
 from virtual_file_dialog import VirtualFileDialog
-from year_planner_metadata import VirtualFileMetadataApplyThread
+from year_planner_metadata import (
+    VirtualFileMetadataApplyThread,
+    VirtualFileReconcileThread,
+)
 
 
 VIRTUAL_FILE_ROLE = QtCore.Qt.ItemDataRole.UserRole.value + 1
@@ -124,6 +127,8 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._virtual_file_records: dict[str, dict[str, Any]] = {}
         self._virtual_file_load_error = ""
         self._virtual_metadata_apply_thread: VirtualFileMetadataApplyThread | None = None
+        self._virtual_reconcile_thread: VirtualFileReconcileThread | None = None
+        self._virtual_reconcile_attempted_years: set[str] = set()
         self._duration_cache: dict[str, str] = {}
         self._audio_cache: dict[str, str] = {}
         self._audio_threads: list[AudioFetchThread] = []
@@ -445,6 +450,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
             self._start_audio_fetch(rows)
 
         self._append_virtual_file_rows(generation, folder_path)
+        self._maybe_start_virtual_reconciliation(generation, folder_path)
         self._sync_scrollbars()
         self.row_count_changed.emit(self.rowCount())
 
@@ -463,7 +469,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
         master_path: Path,
         current_relative_folder: str,
     ) -> None:
-        if record.get("status") not in {"pending", "conflict"}:
+        if record.get("status") not in {"pending", "conflict", "matched"}:
             return
 
         if self._virtual_file_folder_key(
@@ -495,15 +501,25 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 master_path / str(record.get("relative_folder", ""))
                 / str(record.get("filename", ""))
             )
-            status_text = (
-                "Conflicto de asociación"
-                if record.get("status") == "conflict"
-                else "Pendiente de recibir"
-            )
+            record_status = str(record.get("status", "pending"))
+            if record_status == "conflict":
+                status_text = "Conflicto de asociación"
+            elif record_status == "matched":
+                status_text = "Asociado al video real"
+            else:
+                status_text = "Pendiente de recibir"
             tooltip = (
                 f"ARCHIVO FICTICIO — {status_text}\n"
                 f"Ruta prevista: {expected_path}\n"
             )
+            matched_path = str(record.get("matched_path", "")).strip()
+            if matched_path:
+                tooltip += f"Video real: {master_path / matched_path}\n"
+            metadata_status = str(record.get("metadata_status", "pending"))
+            tooltip += f"Aplicación de metadatos: {metadata_status}\n"
+            metadata_error = str(record.get("metadata_error", "")).strip()
+            if metadata_error:
+                tooltip += f"Último error: {metadata_error.splitlines()[0]}\n"
             conflict_reason = str(record.get("conflict_reason", "")).strip()
             if conflict_reason:
                 tooltip += f"Motivo: {conflict_reason}\n"
