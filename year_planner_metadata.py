@@ -441,7 +441,7 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                     reason = str(error)
                     error_traceback = traceback.format_exc()
                     stored_error = (
-                        f"{reason}\\n\\nTraceback:\\n{error_traceback}"
+                        f"{reason}\n\nTraceback:\n{error_traceback}"
                     )
                     try:
                         current_record = self._load_current_record(record_id)
