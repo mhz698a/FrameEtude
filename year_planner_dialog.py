@@ -997,7 +997,11 @@ class YearPlannerDialog(QtWidgets.QDialog):
             marker = (
                 "[FICTICIO · CONFLICTO]"
                 if record.get("status") == "conflict"
-                else "[FICTICIO]"
+                else (
+                    "[FICTICIO · VINCULADO]"
+                    if record.get("status") == "matched"
+                    else "[FICTICIO]"
+                )
             )
             metadata = record.get("metadata", {})
             title = (
@@ -1048,13 +1052,20 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 f"Carpeta prevista: {record.get('relative_folder') or 'master'}",
                 f"TITLE: {title or '(sin valor)'}",
                 f"Estado: {record.get('status') or 'pending'}",
+                f"Aplicación de metadatos: {record.get('metadata_status') or 'pending'}",
             ]
+            matched_path = str(record.get("matched_path", "") or "").strip()
+            if matched_path:
+                lines.append(f"Video real asociado: {matched_path}")
+            metadata_error = str(record.get("metadata_error", "") or "").strip()
+            if metadata_error:
+                lines.append(f"Último error: {metadata_error.splitlines()[0]}")
             conflict_reason = str(
                 record.get("conflict_reason", "") or ""
             ).strip()
             if conflict_reason:
                 lines.append(f"Motivo del conflicto: {conflict_reason}")
-            else:
+            elif not matched_path:
                 lines.append(
                     "Todavía no existe un archivo físico asociado."
                 )
