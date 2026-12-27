@@ -1217,6 +1217,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
             self._virtual_metadata_progress_dialog = None
 
         if not isinstance(report, dict):
+            self.reapply_virtual_metadata_button.setEnabled(True)
             self.status_label.setText(
                 f"{self.status_label.text()}\n"
                 "La aplicación de metadatos no devolvió un resultado."
@@ -1276,6 +1277,10 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 reason = str(item.get("reason", ""))
                 if reason:
                     issues.append(f"{filename}: {reason}")
+                if category == "failed":
+                    error_traceback = str(item.get("traceback", "")).strip()
+                    if error_traceback:
+                        issues.append(error_traceback)
         if issues:
             QtWidgets.QMessageBox.warning(
                 self,
