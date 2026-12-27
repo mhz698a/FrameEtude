@@ -1869,19 +1869,55 @@ class FileTableWidget(QtWidgets.QTableWidget):
                     if error_traceback:
                         details.append(error_traceback)
 
-        if any(counts.values()):
-            if counts["partial"] or counts["blocked"] or counts["unsupported"] or counts["failed"]:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "Resultado de metadatos reservados",
-                    "\n".join(details),
+        has_issues = any(
+            counts[key]
+            for key in ("partial", "blocked", "unsupported", "failed")
+        )
+        if has_issues:
+            dialog = QtWidgets.QDialog(self)
+            dialog.setWindowTitle("Resultado de metadatos reservados")
+            dialog.setMinimumSize(760, 480)
+            layout = QtWidgets.QVBoxLayout(dialog)
+
+            summary = QtWidgets.QLabel(
+                "La ficha se conservó. Los campos que no pudieron aplicarse "
+                "siguen pendientes y pueden corregirse desde su fila."
+            )
+            summary.setWordWrap(True)
+            layout.addWidget(summary)
+
+            totals = QtWidgets.QLabel(" · ".join(details[:5]))
+            totals.setWordWrap(True)
+            layout.addWidget(totals)
+
+            detail_text = QtWidgets.QPlainTextEdit()
+            detail_text.setReadOnly(True)
+            detail_text.setPlainText("\n".join(details[5:]))
+            detail_text.setLineWrapMode(
+                QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap
+            )
+            layout.addWidget(detail_text, 1)
+
+            buttons = QtWidgets.QHBoxLayout()
+            buttons.addStretch(1)
+            copy_button = QtWidgets.QPushButton("Copiar detalles")
+            copy_button.clicked.connect(
+                lambda: QtWidgets.QApplication.clipboard().setText(
+                    detail_text.toPlainText()
                 )
-            else:
-                QtWidgets.QMessageBox.information(
-                    self,
-                    "Metadatos reservados aplicados",
-                    "\n".join(details),
-                )
+            )
+            close_button = QtWidgets.QPushButton("Cerrar")
+            close_button.clicked.connect(dialog.accept)
+            buttons.addWidget(copy_button)
+            buttons.addWidget(close_button)
+            layout.addLayout(buttons)
+            dialog.exec()
+        elif any(counts.values()):
+            QtWidgets.QMessageBox.information(
+                self,
+                "Metadatos reservados aplicados",
+                "\n".join(details),
+            )
 
     def _maybe_start_virtual_reconciliation(
         self,
