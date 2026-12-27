@@ -127,6 +127,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._virtual_file_records: dict[str, dict[str, Any]] = {}
         self._virtual_file_load_error = ""
         self._virtual_metadata_apply_thread: VirtualFileMetadataApplyThread | None = None
+        self._virtual_metadata_pending_records: dict[str, tuple[str, Path, dict[str, Any]]] = {}
         self._virtual_reconcile_thread: VirtualFileReconcileThread | None = None
         self._virtual_reconcile_attempted_years: set[str] = set()
         self._duration_cache: dict[str, str] = {}
@@ -1728,39 +1729,63 @@ class FileTableWidget(QtWidgets.QTableWidget):
         records: list[dict[str, Any]],
     ) -> None:
         """Apply reserved metadata to newly matched files in a worker thread."""
-        active = [
-            dict(record)
-            for record in records
-            if record.get("status") == "matched"
-            and record.get("metadata_status", "pending")
-            not in {"applied", "unsupported"}
-        ]
-        if not active or (
-            self._virtual_metadata_apply_thread is not None
-            and self._virtual_metadata_apply_thread.isRunning()
-        ):
+        for record in records:
+            record_id = str(record.get("id", ""))
+            if (
+                not record_id
+                or record.get("status") != "matched"
+                or record.get("metadata_status", "pending")
+                in {"applied", "unsupported"}
+            ):
+                continue
+            self._virtual_metadata_pending_records[record_id] = (
+                str(year),
+                Path(master_path),
+                dict(record),
+            )
+
+        current = self._virtual_metadata_apply_thread
+        if current is not None and current.isRunning():
             return
 
+        pending = list(self._virtual_metadata_pending_records.values())
+        if not pending:
+            return
+
+        self._virtual_metadata_pending_records.clear()
+        active_year, active_master, _first_record = pending[0]
+        active = [
+            record
+            for queued_year, queued_master, record in pending
+            if queued_year == active_year
+            and os.path.normcase(str(queued_master)) == os.path.normcase(str(active_master))
+        ]
         worker = VirtualFileMetadataApplyThread(
-            year,
-            str(master_path),
+            active_year,
+            str(active_master),
             active,
             self,
         )
         worker.progress.connect(self._on_virtual_metadata_apply_progress)
         worker.completed.connect(self._on_virtual_metadata_apply_completed)
+        worker.finished.connect(self._on_virtual_metadata_worker_finished)
         worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(
-            lambda current=worker: setattr(
-                self,
-                "_virtual_metadata_apply_thread",
-                None,
-            )
-            if self._virtual_metadata_apply_thread is current
-            else None
-        )
         self._virtual_metadata_apply_thread = worker
         worker.start()
+
+    @QtCore.pyqtSlot()
+    def _on_virtual_metadata_worker_finished(self) -> None:
+        current = self.sender()
+        if self._virtual_metadata_apply_thread is current:
+            self._virtual_metadata_apply_thread = None
+        if self._virtual_metadata_pending_records:
+            queued = list(self._virtual_metadata_pending_records.values())
+            first_year, first_master, _record = queued[0]
+            self._start_virtual_metadata_application(
+                first_year,
+                first_master,
+                [record for _year, _master, record in queued],
+            )
 
     @QtCore.pyqtSlot(int, int, str)
     def _on_virtual_metadata_apply_progress(
@@ -1891,13 +1916,6 @@ class FileTableWidget(QtWidgets.QTableWidget):
             and record.get("metadata_status", "pending")
             not in {"applied", "unsupported"}
         ]
-        if matched_needing_application:
-            self._start_virtual_metadata_application(
-                year,
-                master_path,
-                matched_needing_application,
-            )
-
         has_unmatched_records = any(
             record.get("status") in {"pending", "conflict"}
             for record in records
@@ -1908,8 +1926,15 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 master_path,
                 automatic=True,
             )
-        else:
-            self._refresh_virtual_file_rows(records, master_path)
+            return
+
+        self._refresh_virtual_file_rows(records, master_path)
+        if matched_needing_application:
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                matched_needing_application,
+            )
 
     def _start_virtual_reconciliation_worker(
         self,
