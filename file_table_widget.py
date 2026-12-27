@@ -16,10 +16,9 @@ from metadata_edit_lib import (
     comment_status_from_path,
 )
 from about_season_dialog import load_seasons_for_year
-from year_planner_inventory import find_master_folder, scan_year_inventory
+from year_planner_inventory import find_master_folder
 from year_planner_storage import (
     load_virtual_files,
-    reconcile_virtual_file_records,
     save_virtual_files,
 )
 from virtual_file_dialog import VirtualFileDialog
