@@ -2136,87 +2136,6 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 ),
             )
 
-    def reapply_virtual_file_metadata(self, row: int) -> None:
-        """Retry the selected linked virtual-file record from the table row."""
-        record_id = self._virtual_file_id_for_row(row)
-        record = self._virtual_file_records.get(record_id)
-        if not record:
-            return
-        if record.get("status") != "matched":
-            QtWidgets.QMessageBox.information(
-                self,
-                "Restaurar metadatos",
-                "Esta ficha todavía no está asociada a un video real. "
-                "Usa primero 'Buscar video real por nombre'.",
-            )
-            return
-
-        try:
-            year, master_path, _relative_folder = self._virtual_file_context()
-            stored = load_virtual_files(year, master_path=master_path)
-            records = [dict(item) for item in stored["virtual_files"]]
-            target = next(
-                (item for item in records if str(item.get("id", "")) == record_id),
-                None,
-            )
-            if target is None:
-                raise ValueError("La ficha ficticia ya no existe en The_Year.")
-            if target.get("status") != "matched":
-                raise ValueError("La ficha ya no está asociada a un video real.")
-
-            matched_path = str(target.get("matched_path", ""))
-            real_path = (master_path / matched_path).resolve()
-            real_path.relative_to(master_path)
-            if not real_path.is_file():
-                raise FileNotFoundError(
-                    f"No se encontró el video asociado: {matched_path}"
-                )
-
-            metadata = target.get("metadata", {})
-            if not isinstance(metadata, dict) or not any(
-                str(value).strip() for value in metadata.values()
-            ):
-                raise ValueError("La ficha no contiene metadatos reservados.")
-
-            answer = QtWidgets.QMessageBox.warning(
-                self,
-                "Restaurar metadatos del video",
-                (
-                    f"Se volverán a aplicar los valores reservados de:\n"
-                    f"{target.get('filename', '')}\n\n"
-                    f"Video real:\n{real_path}\n\n"
-                    "Los campos no vacíos reemplazarán sus etiquetas "
-                    "correspondientes. Los campos vacíos no se modificarán. "
-                    "La ficha y el plan se conservarán.\n\n¿Continuar?"
-                ),
-                QtWidgets.QMessageBox.StandardButton.Yes
-                | QtWidgets.QMessageBox.StandardButton.No,
-                QtWidgets.QMessageBox.StandardButton.No,
-            )
-            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
-                return
-
-            target["metadata_status"] = "pending"
-            target["metadata_applied_fields"] = []
-            target["metadata_error"] = ""
-            save_virtual_files(
-                year,
-                records,
-                master_path=master_path,
-            )
-            self._virtual_file_records[record_id] = dict(target)
-            self._start_virtual_metadata_application(
-                year,
-                master_path,
-                [target],
-            )
-        except Exception as error:
-            QtWidgets.QMessageBox.critical(
-                self,
-                "No se pudieron restaurar los metadatos",
-                str(error),
-            )
-
     def reconcile_virtual_files_now(self) -> None:
         """Search the complete annual master asynchronously."""
         try:
@@ -2459,12 +2378,6 @@ class FileTableWidget(QtWidgets.QTableWidget):
                             logical_col,
                         )
 
-                    if virtual_record.get("status") == "matched":
-                        menu.addAction(
-                            "Reaplicar metadatos al video real...",
-                            lambda r=virtual_row:
-                                self.reapply_virtual_file_metadata(r),
-                        )
                     menu.addAction(
                         "Buscar video real por nombre...",
                         self.reconcile_virtual_files_now,
