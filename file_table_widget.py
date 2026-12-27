@@ -1826,6 +1826,10 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 filename = str(item.get("filename", "")).strip()
                 if reason:
                     details.append(f"{filename}: {reason}")
+                if category == "failed":
+                    error_traceback = str(item.get("traceback", "")).strip()
+                    if error_traceback:
+                        details.append(error_traceback)
 
         if any(counts.values()):
             if counts["partial"] or counts["blocked"] or counts["unsupported"] or counts["failed"]:
@@ -2842,6 +2846,15 @@ class FileTableWidget(QtWidgets.QTableWidget):
                     metadata = dict(target.get("metadata", {}))
                     metadata.update(change["updates"])
                     target["metadata"] = metadata
+                    if target.get("status") == "matched":
+                        changed_keys = set(change["updates"])
+                        target["metadata_applied_fields"] = [
+                            str(key)
+                            for key in target.get("metadata_applied_fields", [])
+                            if str(key) not in changed_keys
+                        ]
+                        target["metadata_status"] = "pending"
+                        target["metadata_error"] = ""
                     updated_records[record_id] = dict(target)
 
                 save_virtual_files(
@@ -2865,6 +2878,12 @@ class FileTableWidget(QtWidgets.QTableWidget):
                     item = self.item(row, column) if column >= 0 else None
                     if item is not None:
                         item.setText(value)
+                if target.get("status") == "matched":
+                    self._start_virtual_metadata_application(
+                        year,
+                        master_path,
+                        [target],
+                    )
 
         if real_jobs:
             self._run_metadata_jobs(real_jobs)
