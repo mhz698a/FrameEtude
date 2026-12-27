@@ -1710,7 +1710,6 @@ class FileTableWidget(QtWidgets.QTableWidget):
             else None
         )
         self._virtual_metadata_apply_thread = worker
-        self.setEnabled(False)
         worker.start()
 
     @QtCore.pyqtSlot(int, int, str)
@@ -1731,7 +1730,6 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
     @QtCore.pyqtSlot(object)
     def _on_virtual_metadata_apply_completed(self, report: object) -> None:
-        self.setEnabled(True)
         if not isinstance(report, dict):
             return
 
@@ -1793,8 +1791,287 @@ class FileTableWidget(QtWidgets.QTableWidget):
                     "\n".join(details),
                 )
 
+    def _maybe_start_virtual_reconciliation(
+        self,
+        generation: int,
+        folder_path: str,
+    ) -> None:
+        """Run annual matching once in the background when a master folder opens."""
+        if (
+            generation != self._folder_load_generation
+            or folder_path != self._current_folder
+        ):
+            return
+
+        try:
+            year, master_path, _relative_folder = self._virtual_file_context()
+        except Exception:
+            return
+
+        if year in self._virtual_reconcile_attempted_years:
+            return
+
+        self._virtual_reconcile_attempted_years.add(year)
+        self._start_virtual_reconciliation_worker(
+            year,
+            master_path,
+            automatic=True,
+        )
+
+    def _start_virtual_reconciliation_worker(
+        self,
+        year: str,
+        master_path: Path,
+        *,
+        automatic: bool,
+    ) -> None:
+        current = self._virtual_reconcile_thread
+        if current is not None and current.isRunning():
+            if not automatic:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Buscar videos reales",
+                    "La búsqueda anual ya está en curso.",
+                )
+            return
+
+        worker = VirtualFileReconcileThread(
+            year,
+            str(master_path),
+            str(config.BASE_INTERNAL_ROOT),
+            self,
+        )
+        worker._frameetude_automatic = automatic
+        worker.progress.connect(self._on_virtual_reconciliation_progress)
+        worker.completed.connect(
+            lambda result, current=worker:
+                self._on_virtual_reconciliation_completed(current, result)
+        )
+        worker.finished.connect(
+            lambda current=worker: setattr(
+                self,
+                "_virtual_reconcile_thread",
+                None,
+            )
+            if self._virtual_reconcile_thread is current
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._virtual_reconcile_thread = worker
+        if self.progress_label is not None:
+            self.progress_label.setText(
+                "Buscando asociaciones de archivos ficticios..."
+            )
+        worker.start()
+
+    @QtCore.pyqtSlot(str)
+    def _on_virtual_reconciliation_progress(self, message: str) -> None:
+        if self.progress_label is not None:
+            self.progress_label.setText(str(message))
+
+    def _refresh_virtual_file_rows(
+        self,
+        records: list[dict[str, Any]],
+        master_path: Path,
+    ) -> None:
+        """Refresh only synthetic rows, retaining physical rows and selection."""
+        current_folder = self._current_folder
+        if not current_folder:
+            return
+        try:
+            current_relative_folder = (
+                Path(current_folder).expanduser().resolve()
+                .relative_to(master_path.expanduser().resolve())
+                .as_posix()
+            )
+        except (OSError, ValueError):
+            return
+        if current_relative_folder == ".":
+            current_relative_folder = ""
+
+        for row in range(self.rowCount() - 1, -1, -1):
+            if self._is_virtual_file_row(row):
+                self.removeRow(row)
+        self._virtual_file_records.clear()
+
+        for record in records:
+            self._append_virtual_file_record(
+                dict(record),
+                master_path,
+                current_relative_folder,
+            )
+        self._sync_scrollbars()
+        self.row_count_changed.emit(self.rowCount())
+
+    def _on_virtual_reconciliation_completed(
+        self,
+        worker: VirtualFileReconcileThread,
+        result: object,
+    ) -> None:
+        automatic = bool(getattr(worker, "_frameetude_automatic", False))
+        if not isinstance(result, dict) or not result.get("ok"):
+            error = (
+                str(result.get("error", "La búsqueda no devolvió resultados."))
+                if isinstance(result, dict)
+                else "La búsqueda no devolvió resultados."
+            )
+            if automatic:
+                self._virtual_reconcile_attempted_years.discard(
+                    self._selected_year_full()
+                )
+                if self.progress_label is not None:
+                    self.progress_label.setText(
+                        f"No se pudo buscar asociaciones: {error}"
+                    )
+            else:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Búsqueda de archivos reales",
+                    error,
+                )
+            return
+
+        master_path = Path(str(result.get("master_path", "")))
+        records = [
+            dict(item)
+            for item in result.get("records", [])
+            if isinstance(item, dict)
+        ]
+        self._refresh_virtual_file_rows(records, master_path)
+
+        year = self._selected_year_full()
+        active = [
+            record
+            for record in records
+            if record.get("status") == "matched"
+            and record.get("metadata_status", "pending")
+            not in {"applied", "unsupported"}
+        ]
+        if active:
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                active,
+            )
+
+        report = result.get("report", {})
+        matched = len(report.get("matched", [])) if isinstance(report, dict) else 0
+        conflicts = len(report.get("conflicts", [])) if isinstance(report, dict) else 0
+        if self.progress_label is not None:
+            self.progress_label.setText(
+                f"Asociación anual: {matched} vinculados, {conflicts} conflictos."
+            )
+        if not automatic:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Búsqueda completada",
+                (
+                    f"Videos asociados: {matched}\n"
+                    f"Conflictos: {conflicts}\n"
+                    f"Fichas pendientes: {sum(1 for item in records if item.get('status') == 'pending')}"
+                ),
+            )
+
+    def reapply_virtual_file_metadata(self, row: int) -> None:
+        """Retry the selected linked virtual-file record from the table row."""
+        record_id = self._virtual_file_id_for_row(row)
+        record = self._virtual_file_records.get(record_id)
+        if not record:
+            return
+        if record.get("status") != "matched":
+            QtWidgets.QMessageBox.information(
+                self,
+                "Restaurar metadatos",
+                "Esta ficha todavía no está asociada a un video real. "
+                "Usa primero 'Buscar video real por nombre'.",
+            )
+            return
+
+        try:
+            year, master_path, _relative_folder = self._virtual_file_context()
+            stored = load_virtual_files(year, master_path=master_path)
+            records = [dict(item) for item in stored["virtual_files"]]
+            target = next(
+                (item for item in records if str(item.get("id", "")) == record_id),
+                None,
+            )
+            if target is None:
+                raise ValueError("La ficha ficticia ya no existe en The_Year.")
+            if target.get("status") != "matched":
+                raise ValueError("La ficha ya no está asociada a un video real.")
+
+            matched_path = str(target.get("matched_path", ""))
+            real_path = (master_path / matched_path).resolve()
+            real_path.relative_to(master_path)
+            if not real_path.is_file():
+                raise FileNotFoundError(
+                    f"No se encontró el video asociado: {matched_path}"
+                )
+
+            metadata = target.get("metadata", {})
+            if not isinstance(metadata, dict) or not any(
+                str(value).strip() for value in metadata.values()
+            ):
+                raise ValueError("La ficha no contiene metadatos reservados.")
+
+            answer = QtWidgets.QMessageBox.warning(
+                self,
+                "Restaurar metadatos del video",
+                (
+                    f"Se volverán a aplicar los valores reservados de:\n"
+                    f"{target.get('filename', '')}\n\n"
+                    f"Video real:\n{real_path}\n\n"
+                    "Los campos no vacíos reemplazarán sus etiquetas "
+                    "correspondientes. Los campos vacíos no se modificarán. "
+                    "La ficha y el plan se conservarán.\n\n¿Continuar?"
+                ),
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+
+            target["metadata_status"] = "pending"
+            target["metadata_applied_fields"] = []
+            target["metadata_error"] = ""
+            save_virtual_files(
+                year,
+                records,
+                master_path=master_path,
+            )
+            self._virtual_file_records[record_id] = dict(target)
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                [target],
+            )
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(
+                self,
+                "No se pudieron restaurar los metadatos",
+                str(error),
+            )
+
     def reconcile_virtual_files_now(self) -> None:
-        """Search the complete annual master for exact virtual-file matches."""
+        """Search the complete annual master asynchronously."""
+        try:
+            year, master_path, _relative_folder = self._virtual_file_context()
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Buscar videos reales",
+                str(error),
+            )
+            return
+
+        self._start_virtual_reconciliation_worker(
+            year,
+            master_path,
+            automatic=False,
+        )
+
+
         try:
             year, master_path, _relative_folder = self._virtual_file_context()
             inventory = scan_year_inventory(
