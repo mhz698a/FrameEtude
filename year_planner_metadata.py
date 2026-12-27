@@ -13,7 +13,6 @@ from metadata_edit_lib import (
     COMMENT_KEYS,
     MP4,
     comment_status_from_path,
-    comment_status_from_text,
     is_valid_mp4_pair_value,
     save_mp4_updates,
 )
@@ -33,6 +32,22 @@ PLANNER_OWNERSHIP_VALUE = "1"
 _VIRTUAL_FILE_ACTIVE_IDS_LOCK = threading.Lock()
 _ACTIVE_VIRTUAL_FILE_IDS: set[str] = set()
 
+def _clean_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else ""
+    return str(value).strip()
+
+
+def _clean_string_list(values: object) -> list[str]:
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    return [
+        str(item).strip()
+        for item in values
+        if item is not None and str(item).strip()
+    ]
 
 def build_predecessor_map(
     scheduled_paths: dict[str, list[str]],
@@ -96,20 +111,16 @@ def _resolve_master_file(master_path: str | Path, relative_path: str) -> Path:
 def _comment_payload(status: str, raw_comment: str) -> dict[str, object]:
     if status != "ours":
         return {}
-    value = json.loads(raw_comment)
+    try:
+        value = json.loads(raw_comment)
+    except (TypeError, ValueError):
+        return {}
     if not isinstance(value, dict):
         return {}
     return value
 
-
 def _stored_text(payload: dict[str, object], key: str) -> str:
-    value = payload.get(key, "")
-    if value is None:
-        return ""
-    if isinstance(value, (list, tuple)):
-        value = value[0] if value else ""
-    return str(value).strip()
-
+    return _clean_text(payload.get(key, ""))
 
 def _verify_mp4_updates(path: str, updates: dict[str, str]) -> None:
     """Read the file again and ensure every requested MP4 tag was persisted."""
@@ -310,11 +321,7 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
             self.completed.emit(report)
             return
 
-        comment_field_keys = set(COMMENT_KEYS) - {
-            "_planner_after_of_episode"
-        }
-        # Estimated duration is display-only. Keep it in the virtual record,
-        # but never treat it as an MP4 metadata atom or an unsupported field.
+        comment_field_keys = set(COMMENT_KEYS) - {PLANNER_OWNERSHIP_KEY}
         display_only_field_keys = {"duration"}
         supported_field_keys = (
             set(COLUMN_TO_ATOM)
@@ -326,9 +333,21 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
             if self.isInterruptionRequested():
                 break
 
-            record_id = str(requested_record.get("id", ""))
-            requested_filename = str(requested_record.get("filename", ""))
+            record_id = _clean_text(requested_record.get("id", ""))
+            requested_filename = _clean_text(
+                requested_record.get("filename", "")
+            )
             self.progress.emit(index - 1, total, requested_filename)
+
+            if not record_id:
+                report["failed"].append(
+                    {
+                        "id": "",
+                        "filename": requested_filename,
+                        "reason": "La ficha ficticia no tiene un ID válido.",
+                    }
+                )
+                continue
 
             with _VIRTUAL_FILE_ACTIVE_IDS_LOCK:
                 if record_id in _ACTIVE_VIRTUAL_FILE_IDS:
@@ -345,8 +364,10 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
             try:
                 try:
                     record = self._load_current_record(record_id)
-                    filename = str(record.get("filename", requested_filename))
-                    if str(record.get("status", "")) != "matched":
+                    filename = _clean_text(
+                        record.get("filename", requested_filename)
+                    )
+                    if _clean_text(record.get("status", "")) != "matched":
                         report["skipped"].append(
                             {
                                 "id": record_id,
@@ -356,7 +377,10 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         )
                         continue
 
-                    current_status = str(record.get("metadata_status", "pending"))
+                    current_status = (
+                        _clean_text(record.get("metadata_status", "pending"))
+                        or "pending"
+                    )
                     if current_status in {"applied", "unsupported"}:
                         report["skipped"].append(
                             {
@@ -373,17 +397,17 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                             "La ficha contiene metadatos con formato inválido."
                         )
 
-                    applied_fields = [
-                        str(key)
-                        for key in record.get("metadata_applied_fields", [])
-                    ]
+                    applied_fields = _clean_string_list(
+                        record.get("metadata_applied_fields", [])
+                    )
                     applied_set = set(applied_fields)
 
                     unsupported_fields = sorted(
-                        key for key in metadata
-                        if key not in supported_field_keys
-                        and str(metadata.get(key, "")).strip()
-                        and key not in applied_set
+                        str(key)
+                        for key, val in metadata.items()
+                        if str(key) not in supported_field_keys
+                        and _clean_text(val)
+                        and str(key) not in applied_set
                     )
                     if unsupported_fields:
                         reason = (
@@ -405,8 +429,6 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         )
                         continue
 
-                    # Mark the record as running only after this worker owns it.
-                    # A stale "applying" state from a previous process is retryable.
                     self._persist_state(
                         record_id,
                         "applying",
@@ -414,7 +436,9 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         "",
                     )
 
-                    relative_path = str(record.get("matched_path", ""))
+                    relative_path = _clean_text(
+                        record.get("matched_path", "")
+                    )
                     path = _resolve_master_file(master, relative_path)
                     if not path.is_file():
                         raise FileNotFoundError(
@@ -422,10 +446,10 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         )
 
                     remaining = {
-                        str(key): str(value).strip()
+                        str(key): _clean_text(value)
                         for key, value in metadata.items()
                         if (
-                            str(value).strip()
+                            _clean_text(value)
                             and str(key) not in applied_set
                             and str(key) not in display_only_field_keys
                         )
@@ -471,11 +495,13 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         continue
 
                     normal_updates = {
-                        key: value for key, value in remaining.items()
+                        key: value
+                        for key, value in remaining.items()
                         if key in COLUMN_TO_ATOM
                     }
                     comment_updates = {
-                        key: value for key, value in remaining.items()
+                        key: value
+                        for key, value in remaining.items()
                         if key in comment_field_keys
                     }
 
@@ -490,19 +516,19 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         normal_updates.pop(key, None)
                     blocked_fields.extend(invalid_pair_fields)
 
+                    blocked_comment_fields: list[str] = []
                     if comment_updates:
-                        comment_status, _raw_comment = comment_status_from_path(
-                            str(path)
+                        comment_status, _raw_comment = (
+                            comment_status_from_path(str(path))
                         )
                         if comment_status == "foreign":
-                            blocked_fields.extend(sorted(comment_updates))
+                            blocked_comment_fields = sorted(comment_updates)
+                            blocked_fields.extend(blocked_comment_fields)
                             comment_updates = {}
 
                     updates = {**normal_updates, **comment_updates}
+                    
                     if updates:
-                        # Use FrameEtude's existing metadata writer directly.
-                        # A second full-sized copy of every video made metadata
-                        # recovery unnecessarily slow, especially for large files.
                         save_mp4_updates(str(path), updates)
                         _verify_mp4_updates(str(path), updates)
                         applied_fields = list(
@@ -517,15 +543,14 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                                 + ", ".join(invalid_pair_fields)
                                 + ". Corrige esos campos en la ficha ficticia."
                             )
-                        if comment_updates == {} and any(
-                            key not in invalid_pair_fields
-                            for key in blocked_fields
-                        ):
+                        if blocked_comment_fields:
                             reason_parts.append(
                                 "Se conservaron los comentarios ajenos a FrameEtude."
                             )
                         reason = " ".join(reason_parts)
-                        next_status = "partial" if applied_fields else "blocked"
+                        next_status = (
+                            "partial" if applied_fields else "blocked"
+                        )
                         report_key = next_status
                     else:
                         reason = ""
@@ -544,7 +569,7 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                             "filename": filename,
                             "path": str(path),
                             "fields": sorted(updates),
-                            "blocked_fields": blocked_comment_fields,
+                            "blocked_fields": list(blocked_fields),
                             "reason": reason,
                         }
                     )
@@ -556,12 +581,9 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                     )
                     try:
                         current_record = self._load_current_record(record_id)
-                        current_applied = [
-                            str(key)
-                            for key in current_record.get(
-                                "metadata_applied_fields", []
-                            )
-                        ]
+                        current_applied = _clean_string_list(
+                            current_record.get("metadata_applied_fields", [])
+                        )
                         self._persist_state(
                             record_id,
                             "failed",
@@ -576,7 +598,9 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         {
                             "id": record_id,
                             "filename": requested_filename,
-                            "path": str(requested_record.get("matched_path", "")),
+                            "path": _clean_text(
+                                requested_record.get("matched_path", "")
+                            ),
                             "reason": reason,
                             "traceback": error_traceback,
                         }
