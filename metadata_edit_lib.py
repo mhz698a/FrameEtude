@@ -292,11 +292,21 @@ def _set_text_tag(tags: Any, atom: str, value: Any) -> None:
 
 
 def _set_pair_tag(tags: Any, atom: str, value: Any) -> None:
-    pair = _parse_pair_value(value)
-    if pair is None:
+    text = _safe_text(value)
+    if not text:
         _delete_tag(tags, atom)
-    else:
-        tags[atom] = [pair]
+        return
+
+    pair = _parse_pair_value(text)
+    if pair is None:
+        field_name = "Track" if atom == "trkn" else "Disk"
+        raise ValueError(
+            f"Valor inválido para {field_name}: {text!r}. "
+            "Usa un número o el formato número/total. "
+            "No se modificó la etiqueta existente."
+        )
+
+    tags[atom] = [pair]
 
 
 def save_mp4_updates(
