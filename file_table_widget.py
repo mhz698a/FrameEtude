@@ -618,6 +618,11 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 )
 
             if key == "filename":
+                if target.get("status") == "matched":
+                    raise ValueError(
+                        "Esta ficha ya está asociada a un video real. "
+                        "No se puede cambiar su nombre desde la reserva vinculada."
+                    )
                 new_filename = str(value).strip()
                 if any(
                     item.get("id") != record_id
@@ -646,6 +651,15 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 else:
                     metadata.pop(key, None)
                 target["metadata"] = metadata
+                if target.get("status") == "matched":
+                    applied_fields = [
+                        str(field)
+                        for field in target.get("metadata_applied_fields", [])
+                        if str(field) != key
+                    ]
+                    target["metadata_applied_fields"] = applied_fields
+                    target["metadata_status"] = "pending"
+                    target["metadata_error"] = ""
 
             save_virtual_files(
                 year,
@@ -686,10 +700,24 @@ class FileTableWidget(QtWidgets.QTableWidget):
         if conflict_reason:
             tooltip += f"Motivo: {conflict_reason}\n"
         tooltip += f"ID: {record_id}"
+        if target.get("status") == "matched":
+            tooltip = (
+                f"ARCHIVO FICTICIO — Asociado al video real\\n"
+                f"Video real: {master_path / str(target.get('matched_path', ''))}\\n"
+                f"Aplicación de metadatos: {target.get('metadata_status', 'pending')}\\n"
+                f"ID: {record_id}"
+            )
         for current_column in range(self.columnCount()):
             current_item = self.item(row, current_column)
             if current_item is not None:
                 current_item.setToolTip(tooltip)
+
+        if target.get("status") == "matched" and key != "filename":
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                [target],
+            )
         return True
 
     def _edit_virtual_file_cell(
@@ -2219,7 +2247,14 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
                 if self._is_virtual_file_row(index.row()):
                     virtual_row = index.row()
-                    if logical_key != "audio":
+                    virtual_record = self._virtual_file_records.get(
+                        self._virtual_file_id_for_row(virtual_row),
+                        {},
+                    )
+                    if logical_key != "audio" and not (
+                        logical_key == "filename"
+                        and virtual_record.get("status") == "matched"
+                    ):
                         menu.addAction(
                             "Editar esta celda",
                             self.edit_current_cell,
@@ -2288,6 +2323,12 @@ class FileTableWidget(QtWidgets.QTableWidget):
                             logical_col,
                         )
 
+                    if virtual_record.get("status") == "matched":
+                        menu.addAction(
+                            "Reaplicar metadatos al video real...",
+                            lambda r=virtual_row:
+                                self.reapply_virtual_file_metadata(r),
+                        )
                     menu.addAction(
                         "Buscar video real por nombre...",
                         self.reconcile_virtual_files_now,
