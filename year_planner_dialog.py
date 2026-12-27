@@ -16,14 +16,10 @@ from year_planner_inventory import InventoryEntry, scan_year_inventory
 from year_planner_storage import (
     load_year_plan,
     load_virtual_files,
-    reconcile_virtual_file_records,
     save_year_plan,
     virtual_plan_path,
 )
-from year_planner_metadata import (
-    VirtualFileMetadataApplyThread,
-    YearPlannerMetadataSyncThread,
-)
+from year_planner_metadata import YearPlannerMetadataSyncThread
 
 
 PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole.value
@@ -622,8 +618,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._metadata_sync_progress_dialog = None
         self._metadata_sync_loop = None
         self._metadata_sync_result = None
-        self._virtual_metadata_apply_thread: VirtualFileMetadataApplyThread | None = None
-        self._virtual_metadata_progress_dialog = None
         self._missing_paths: set[str] = set()
         self._plan_load_error = ""
         self._markdown_path = ""
@@ -903,11 +897,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
         }
 
         try:
-            reconciliation = reconcile_virtual_file_records(
-                self.year,
-                inventory["files"],
-                master_path=self.master_path,
-            )
             plan = load_year_plan(self.year, master_path=self.master_path)
             virtual_data = load_virtual_files(
                 self.year,
@@ -920,24 +909,29 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 for day, paths in plan["scheduled_paths"].items()
             }
 
+            planned_paths = set(self._pending_paths)
+            for paths in self._scheduled_paths.values():
+                planned_paths.update(paths)
+
             for record in virtual_data["virtual_files"]:
-                if record["status"] not in {"pending", "conflict"}:
+                relative_path = virtual_plan_path(record["id"])
+                is_still_in_plan = relative_path in planned_paths
+                if record["status"] not in {"pending", "conflict"} and not (
+                    record["status"] == "matched" and is_still_in_plan
+                ):
                     continue
 
-                relative_path = virtual_plan_path(record["id"])
                 self._virtual_records[relative_path] = dict(record)
                 self._virtual_plan_paths.add(relative_path)
                 self._entries[relative_path] = {
-                    "path": "",
+                    "path": str(
+                        Path(self.master_path) / str(record.get("matched_path", ""))
+                    ) if record.get("status") == "matched" else "",
                     "relative_path": relative_path,
                     "source_folder": str(record["relative_folder"]),
                     "filename": str(record["filename"]),
                     "extension": Path(str(record["filename"])).suffix.lower(),
                 }
-
-            planned_paths = set(self._pending_paths)
-            for paths in self._scheduled_paths.values():
-                planned_paths.update(paths)
             for relative_path in planned_paths - set(self._entries):
                 parts = relative_path.rsplit("/", 1)
                 filename = parts[-1]
@@ -983,171 +977,13 @@ class YearPlannerDialog(QtWidgets.QDialog):
             "archivos ya no aparecen en el inventario; se conservarán al guardar."
             if self._missing_paths else ""
         )
-        reconcile_note = ""
-        matched_count = len(reconciliation.get("matched", []))
-        conflict_count = len(reconciliation.get("conflicts", []))
-        detached_count = len(reconciliation.get("detached", []))
-        if matched_count or conflict_count or detached_count:
-            reconcile_note = (
-                f" Asociación automática: {matched_count} vinculados, "
-                f"{conflict_count} en conflicto, "
-                f"{detached_count} recuperados como ficticios."
-            )
         self.status_label.setText(
             f"Inventario cargado: {len(inventory['files'])} archivos y "
-            f"{len(self._virtual_records)} ficticios. "
+            f"{len(self._virtual_records)} fichas ficticias en el plan. "
             f"Documento: {self._markdown_path}. "
             "La programación se carga desde el Markdown y puede modificarse aquí."
-            f"{reconcile_note}{missing_note}"
+            f"{missing_note}"
         )
-        self._start_virtual_metadata_application(
-            virtual_data["virtual_files"]
-        )
-
-    @staticmethod
-    def _configure_planner_progress_dialog(
-        progress: QtWidgets.QProgressDialog,
-    ) -> None:
-        """Keep long filenames from expanding progress dialogs horizontally."""
-        progress.setFixedWidth(540)
-        progress.setSizeGripEnabled(False)
-        label = progress.findChild(QtWidgets.QLabel)
-        if label is not None:
-            label.setWordWrap(True)
-            label.setMaximumWidth(500)
-
-    def _start_virtual_metadata_application(
-        self,
-        records: list[dict[str, object]],
-    ) -> None:
-        """Apply stored metadata to newly associated videos without blocking the dialog."""
-        active = [
-            dict(record)
-            for record in records
-            if record.get("status") == "matched"
-            and record.get("metadata_status", "pending")
-            not in {"applied", "unsupported"}
-        ]
-        if not active or (
-            self._virtual_metadata_apply_thread is not None
-            and self._virtual_metadata_apply_thread.isRunning()
-        ):
-            return
-
-        worker = VirtualFileMetadataApplyThread(
-            self.year,
-            self.master_path,
-            active,
-            self,
-        )
-        progress = QtWidgets.QProgressDialog(
-            "Aplicando metadatos reservados a videos asociados...",
-            "",
-            0,
-            max(1, len(active)),
-            self,
-        )
-        progress.setWindowTitle("Archivos ficticios")
-        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
-        progress.setCancelButton(None)
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        self._configure_planner_progress_dialog(progress)
-
-        worker.progress.connect(self._on_virtual_metadata_apply_progress)
-        worker.completed.connect(self._on_virtual_metadata_apply_completed)
-        worker.finished.connect(
-            lambda current=worker: setattr(
-                self,
-                "_virtual_metadata_apply_thread",
-                None,
-            )
-            if self._virtual_metadata_apply_thread is current
-            else None
-        )
-        worker.finished.connect(worker.deleteLater)
-        self._virtual_metadata_apply_thread = worker
-        self._virtual_metadata_progress_dialog = progress
-        worker.start()
-        progress.show()
-
-    @QtCore.pyqtSlot(int, int, str)
-    def _on_virtual_metadata_apply_progress(
-        self,
-        index: int,
-        total: int,
-        filename: str,
-    ) -> None:
-        progress = self._virtual_metadata_progress_dialog
-        if progress is None:
-            return
-        progress.setRange(0, max(1, total))
-        progress.setValue(index)
-        progress.setLabelText(
-            f"Aplicando metadatos ({index}/{total})\n{filename}"
-        )
-
-    @QtCore.pyqtSlot(object)
-    def _on_virtual_metadata_apply_completed(self, report: object) -> None:
-        progress = self._virtual_metadata_progress_dialog
-        if progress is not None:
-            progress.close()
-            progress.deleteLater()
-            self._virtual_metadata_progress_dialog = None
-
-        if not isinstance(report, dict):
-            self.status_label.setText(
-                f"{self.status_label.text()}\n"
-                "La aplicación de metadatos no devolvió un resultado."
-            )
-            return
-
-
-        counts = {
-            key: len(report.get(key, []))
-            for key in (
-                "applied", "partial", "blocked", "unsupported", "failed"
-            )
-        }
-        refreshed = report.get("applied", []) + report.get("partial", [])
-        table = getattr(self.parent(), "file_table", None)
-        if table is not None:
-            for item in refreshed:
-                relative_path = str(item.get("path", "")).replace("\\", "/")
-                if relative_path:
-                    table.invalidate_folder(
-                        str((Path(self.master_path) / relative_path).parent)
-                    )
-            current_folder = table.current_folder_path()
-            if current_folder:
-                table.load_folder(current_folder)
-
-        summary = (
-            f"Metadatos de fichas ficticias: {counts['applied']} aplicados, "
-            f"{counts['partial']} parciales, {counts['blocked']} bloqueados, "
-            f"{counts['unsupported']} no compatibles, "
-            f"{counts['failed']} errores."
-        )
-        self.status_label.setText(f"{self.status_label.text()}\n{summary}")
-
-        issues = []
-        for category in ("partial", "blocked", "unsupported", "failed"):
-            for item in report.get(category, [])[:6]:
-                filename = str(item.get("filename", ""))
-                reason = str(item.get("reason", ""))
-                if reason:
-                    issues.append(f"{filename}: {reason}")
-                if category == "failed":
-                    error_traceback = str(item.get("traceback", "")).strip()
-                    if error_traceback:
-                        issues.append(error_traceback)
-        if issues:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Aplicación parcial de metadatos",
-                summary + "\n\n" + "\n".join(issues),
-            )
 
     def _entry_label(self, relative_path: str) -> str:
         entry = self._entries[relative_path]
@@ -2835,16 +2671,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
         for duration_thread in duration_threads:
             if duration_thread.isRunning():
                 duration_thread.wait()
-
-        virtual_metadata_thread = self._virtual_metadata_apply_thread
-        if virtual_metadata_thread is not None and virtual_metadata_thread.isRunning():
-            virtual_metadata_thread.requestInterruption()
-            virtual_metadata_thread.wait()
-        progress = self._virtual_metadata_progress_dialog
-        if progress is not None:
-            progress.close()
-            progress.deleteLater()
-            self._virtual_metadata_progress_dialog = None
 
         if not self._dirty and not self._metadata_sync_pending:
             event.accept()
