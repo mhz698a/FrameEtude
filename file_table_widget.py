@@ -1862,11 +1862,50 @@ class FileTableWidget(QtWidgets.QTableWidget):
             return
 
         self._virtual_reconcile_attempted_years.add(year)
-        self._start_virtual_reconciliation_worker(
-            year,
-            master_path,
-            automatic=True,
+        try:
+            stored = load_virtual_files(year, master_path=master_path)
+            records = [
+                dict(item)
+                for item in stored.get("virtual_files", [])
+                if isinstance(item, dict)
+            ]
+        except Exception as error:
+            self._virtual_reconcile_attempted_years.discard(year)
+            if self.progress_label is not None:
+                self.progress_label.setText(
+                    f"No se pudieron leer las fichas ficticias: {error}"
+                )
+            return
+
+        if not records:
+            return
+
+        matched_needing_application = [
+            record
+            for record in records
+            if record.get("status") == "matched"
+            and record.get("metadata_status", "pending")
+            not in {"applied", "unsupported"}
+        ]
+        if matched_needing_application:
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                matched_needing_application,
+            )
+
+        has_unmatched_records = any(
+            record.get("status") in {"pending", "conflict"}
+            for record in records
         )
+        if has_unmatched_records:
+            self._start_virtual_reconciliation_worker(
+                year,
+                master_path,
+                automatic=True,
+            )
+        else:
+            self._refresh_virtual_file_rows(records, master_path)
 
     def _start_virtual_reconciliation_worker(
         self,
