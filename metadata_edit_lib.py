@@ -276,6 +276,12 @@ def _parse_pair_value(value: Any) -> tuple[int, int] | None:
     return first, second
 
 
+def is_valid_mp4_pair_value(value: Any) -> bool:
+    """Return whether Track/Disk can be represented as an MP4 index pair."""
+    text = _safe_text(value)
+    return not text or _parse_pair_value(text) is not None
+
+
 def _delete_tag(tags: Any, atom: str) -> None:
     try:
         del tags[atom]
