@@ -11,7 +11,9 @@ from PyQt6 import QtCore
 from metadata_edit_lib import (
     COLUMN_TO_ATOM,
     COMMENT_KEYS,
+    MP4,
     comment_status_from_path,
+    comment_status_from_text,
     is_valid_mp4_pair_value,
     save_mp4_updates,
 )
@@ -107,6 +109,64 @@ def _stored_text(payload: dict[str, object], key: str) -> str:
     if isinstance(value, (list, tuple)):
         value = value[0] if value else ""
     return str(value).strip()
+
+
+def _verify_mp4_updates(path: str, updates: dict[str, str]) -> None:
+    """Read the file again and ensure every requested MP4 tag was persisted."""
+    if MP4 is None:
+        raise RuntimeError("mutagen.mp4 no está disponible para verificar las etiquetas.")
+
+    media = MP4(path)
+    tags = media.tags or {}
+    missing: list[str] = []
+
+    for key in updates:
+        atom = COLUMN_TO_ATOM.get(key)
+        if atom is not None:
+            stored_values = tags.get(atom)
+            if not stored_values:
+                missing.append(key)
+            elif key in {"track", "disk"}:
+                value = str(updates[key]).strip()
+                parts = value.split("/", 1)
+                try:
+                    expected_pair = (
+                        int(parts[0].strip()),
+                        int(parts[1].strip()) if len(parts) > 1 else 0,
+                    )
+                    actual_pair = stored_values[0]
+                    if (
+                        int(actual_pair[0]) != expected_pair[0]
+                        or int(actual_pair[1]) != expected_pair[1]
+                    ):
+                        missing.append(key)
+                except (TypeError, ValueError, IndexError):
+                    missing.append(key)
+            continue
+
+        if key in COMMENT_KEYS:
+            status, raw_comment = comment_status_from_path(path)
+            if status != "ours":
+                missing.append(key)
+                continue
+            try:
+                payload = json.loads(raw_comment)
+            except (TypeError, ValueError):
+                missing.append(key)
+                continue
+            value = payload.get(key, "")
+            if isinstance(value, (list, tuple)):
+                present = any(str(part).strip() for part in value)
+            else:
+                present = bool(str(value or "").strip())
+            if not present:
+                missing.append(key)
+
+    if missing:
+        raise RuntimeError(
+            "El archivo se guardó, pero no se pudieron confirmar estas etiquetas: "
+            + ", ".join(sorted(set(missing)))
+        )
 
 
 class VirtualFileReconcileThread(QtCore.QThread):
@@ -444,6 +504,7 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         # A second full-sized copy of every video made metadata
                         # recovery unnecessarily slow, especially for large files.
                         save_mp4_updates(str(path), updates)
+                        _verify_mp4_updates(str(path), updates)
                         applied_fields = list(
                             dict.fromkeys(applied_fields + sorted(updates))
                         )
