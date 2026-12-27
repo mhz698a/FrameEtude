@@ -17,7 +17,6 @@ from year_planner_storage import (
     load_year_plan,
     load_virtual_files,
     reconcile_virtual_file_records,
-    save_virtual_files,
     save_year_plan,
     virtual_plan_path,
 )
@@ -765,18 +764,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self.export_plan_button.setMenu(self.export_plan_menu)
         plan_header.addWidget(self.export_plan_button)
 
-        self.reapply_virtual_metadata_button = QtWidgets.QPushButton(
-            "Restaurar metadatos"
-        )
-        self.reapply_virtual_metadata_button.setToolTip(
-            "Volver a aplicar al video real los metadatos no vacíos guardados "
-            "en su ficha ficticia de The_Year, sin modificar fechas ni orden."
-        )
-        self.reapply_virtual_metadata_button.clicked.connect(
-            self.reapply_reserved_metadata
-        )
-        self.reapply_virtual_metadata_button.setEnabled(False)
-        plan_header.addWidget(self.reapply_virtual_metadata_button)
         plan_column.addLayout(plan_header)
 
         self.plan_tree = PlannerTreeWidget()
@@ -926,17 +913,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 self.year,
                 master_path=self.master_path,
             )
-            self.reapply_virtual_metadata_button.setEnabled(
-                any(
-                    record.get("status") == "matched"
-                    and isinstance(record.get("metadata"), dict)
-                    and any(
-                        str(value).strip()
-                        for value in record["metadata"].values()
-                    )
-                    for record in virtual_data["virtual_files"]
-                )
-            )
             self._markdown_path = plan["markdown_path"]
             self._pending_paths = list(plan["pending_paths"])
             self._scheduled_paths = {
@@ -1040,101 +1016,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
             label.setWordWrap(True)
             label.setMaximumWidth(500)
 
-    def reapply_reserved_metadata(self) -> None:
-        """
-        Restore real-video fields from the metadata retained in matched records.
-
-        Only the application ledger is reset. The plan, virtual metadata,
-        matching paths, dates and ordering remain unchanged.
-        """
-        if self._plan_load_error:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Restaurar metadatos",
-                "The_Year no se pudo interpretar con seguridad. No se modificó.",
-            )
-            return
-
-        worker = self._virtual_metadata_apply_thread
-        if worker is not None and worker.isRunning():
-            QtWidgets.QMessageBox.information(
-                self,
-                "Restaurar metadatos",
-                "Ya hay una aplicación de metadatos en curso.",
-            )
-            return
-
-        try:
-            stored = load_virtual_files(
-                self.year,
-                master_path=self.master_path,
-            )
-            records = [dict(item) for item in stored["virtual_files"]]
-            matched = [
-                item for item in records
-                if item.get("status") == "matched"
-                and isinstance(item.get("metadata"), dict)
-                and any(
-                    str(value).strip()
-                    for value in item["metadata"].values()
-                )
-            ]
-            if not matched:
-                QtWidgets.QMessageBox.information(
-                    self,
-                    "Restaurar metadatos",
-                    "No hay fichas asociadas con metadatos reservados para restaurar.",
-                )
-                return
-
-            filenames = [str(item.get("filename", "")) for item in matched[:12]]
-            details = "\n".join(f"• {name}" for name in filenames)
-            if len(matched) > len(filenames):
-                details += f"\n… y {len(matched) - len(filenames)} más"
-
-            answer = QtWidgets.QMessageBox.warning(
-                self,
-                "Restaurar metadatos reservados",
-                (
-                    f"Se volverán a aplicar los metadatos no vacíos de "
-                    f"{len(matched)} ficha(s) ficticia(s) asociada(s):\n\n"
-                    f"{details}\n\n"
-                    "Los valores reservados reemplazarán los campos "
-                    "correspondientes del video real. Los campos vacíos no "
-                    "se modificarán. Se conservarán las fichas, las fechas "
-                    "y el orden del plan.\n\n¿Continuar?"
-                ),
-                QtWidgets.QMessageBox.StandardButton.Yes
-                | QtWidgets.QMessageBox.StandardButton.No,
-                QtWidgets.QMessageBox.StandardButton.No,
-            )
-            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
-                return
-
-            matched_ids = {str(item.get("id", "")) for item in matched}
-            for record in records:
-                if str(record.get("id", "")) in matched_ids:
-                    record["metadata_status"] = "pending"
-                    record["metadata_applied_fields"] = []
-                    record["metadata_error"] = ""
-
-            markdown_path = save_virtual_files(
-                self.year,
-                records,
-                master_path=self.master_path,
-            )
-            self._markdown_path = str(markdown_path)
-            self.status_label.setText(
-                f"Restaurando metadatos reservados desde {markdown_path}..."
-            )
-            self._start_virtual_metadata_application(records)
-        except Exception as error:
-            QtWidgets.QMessageBox.critical(
-                self,
-                "No se pudieron restaurar los metadatos",
-                str(error),
-            )
-
     def _start_virtual_metadata_application(
         self,
         records: list[dict[str, object]],
@@ -1153,7 +1034,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
         ):
             return
 
-        self.reapply_virtual_metadata_button.setEnabled(False)
         worker = VirtualFileMetadataApplyThread(
             self.year,
             self.master_path,
@@ -1217,7 +1097,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
             self._virtual_metadata_progress_dialog = None
 
         if not isinstance(report, dict):
-            self.reapply_virtual_metadata_button.setEnabled(True)
             self.status_label.setText(
                 f"{self.status_label.text()}\n"
                 "La aplicación de metadatos no devolvió un resultado."
@@ -1231,24 +1110,6 @@ class YearPlannerDialog(QtWidgets.QDialog):
                 "applied", "partial", "blocked", "unsupported", "failed"
             )
         }
-        try:
-            latest = load_virtual_files(
-                self.year,
-                master_path=self.master_path,
-            )
-            has_recoverable_records = any(
-                record.get("status") == "matched"
-                and isinstance(record.get("metadata"), dict)
-                and any(
-                    str(value).strip()
-                    for value in record["metadata"].values()
-                )
-                for record in latest["virtual_files"]
-            )
-        except Exception:
-            has_recoverable_records = False
-        self.reapply_virtual_metadata_button.setEnabled(has_recoverable_records)
-
         refreshed = report.get("applied", []) + report.get("partial", [])
         table = getattr(self.parent(), "file_table", None)
         if table is not None:
