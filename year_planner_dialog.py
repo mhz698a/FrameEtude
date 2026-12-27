@@ -597,6 +597,23 @@ class PlannerDateRegenerationDialog(PlannerDateDialog):
         return weekdays, custom_dates
 
 
+class PlannerInventoryScanThread(QtCore.QThread):
+    """Build the annual video inventory without blocking the planner window."""
+
+    completed = QtCore.pyqtSignal(object)
+
+    def __init__(self, year: str, parent=None):
+        super().__init__(parent)
+        self.year = str(year)
+
+    def run(self) -> None:
+        try:
+            inventory = scan_year_inventory(self.year)
+            self.completed.emit({"ok": True, "inventory": inventory})
+        except Exception as error:
+            self.completed.emit({"ok": False, "error": str(error)})
+
+
 class YearPlannerDialog(QtWidgets.QDialog):
     """Annual planner with Markdown persistence, date assignment and ordering."""
 
@@ -608,6 +625,7 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._title_cache: dict[str, str] = {}
         self._title_requested: set[str] = set()
         self._title_fetch_thread: PlannerTitleFetchThread | None = None
+        self._inventory_thread: PlannerInventoryScanThread | None = None
         self._available_items: dict[str, QtWidgets.QListWidgetItem] = {}
         self._plan_items: dict[str, QtWidgets.QTreeWidgetItem] = {}
         self._virtual_records: dict[str, dict[str, object]] = {}
@@ -877,19 +895,48 @@ class YearPlannerDialog(QtWidgets.QDialog):
         self._update_assignment_date_status()
 
     def _load_inventory(self) -> None:
-        try:
-            inventory = scan_year_inventory(self.year)
-        except Exception as error:
+        """Start annual inventory enumeration in a worker thread."""
+        self.master_label.setText("Leyendo carpeta master...")
+        self.status_label.setText(
+            "Leyendo el inventario anual en segundo plano. "
+            "La ventana seguirá respondiendo."
+        )
+        worker = PlannerInventoryScanThread(self.year, self)
+        worker.completed.connect(self._on_inventory_scan_completed)
+        worker.finished.connect(
+            lambda current=worker: setattr(
+                self,
+                "_inventory_thread",
+                None,
+            )
+            if self._inventory_thread is current
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._inventory_thread = worker
+        worker.start()
+
+    @QtCore.pyqtSlot(object)
+    def _on_inventory_scan_completed(self, result: object) -> None:
+        if not isinstance(result, dict) or not result.get("ok"):
+            error = (
+                str(result.get("error", "No se pudo leer el inventario anual."))
+                if isinstance(result, dict)
+                else "No se pudo leer el inventario anual."
+            )
             self.master_label.setText(
                 "No se pudo localizar o leer la carpeta master."
             )
-            self.status_label.setText(str(error))
+            self.status_label.setText(error)
             self.available_list.setEnabled(False)
             self.save_button.setEnabled(False)
             self.export_plan_button.setEnabled(False)
             self._update_buttons()
             return
 
+        self._populate_inventory(result["inventory"])
+
+    def _populate_inventory(self, inventory: dict[str, object]) -> None:
         self.master_path = inventory["master_path"]
         self.master_label.setText(f"Master: {self.master_path}")
         self._entries = {
@@ -2669,6 +2716,12 @@ class YearPlannerDialog(QtWidgets.QDialog):
         return True
 
     def closeEvent(self, event) -> None:
+        inventory_thread = self._inventory_thread
+        if inventory_thread is not None and inventory_thread.isRunning():
+            inventory_thread.requestInterruption()
+            inventory_thread.wait()
+        self._inventory_thread = None
+
         title_thread = self._title_fetch_thread
         if title_thread is not None and title_thread.isRunning():
             title_thread.requestInterruption()
