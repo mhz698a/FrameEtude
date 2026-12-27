@@ -16,14 +16,16 @@ from metadata_edit_lib import (
     comment_status_from_path,
 )
 from about_season_dialog import load_seasons_for_year
-from year_planner_inventory import find_master_folder, scan_year_inventory
+from year_planner_inventory import find_master_folder
 from year_planner_storage import (
     load_virtual_files,
-    reconcile_virtual_file_records,
     save_virtual_files,
 )
 from virtual_file_dialog import VirtualFileDialog
-from year_planner_metadata import VirtualFileMetadataApplyThread
+from year_planner_metadata import (
+    VirtualFileMetadataApplyThread,
+    VirtualFileReconcileThread,
+)
 
 
 VIRTUAL_FILE_ROLE = QtCore.Qt.ItemDataRole.UserRole.value + 1
@@ -124,6 +126,11 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._virtual_file_records: dict[str, dict[str, Any]] = {}
         self._virtual_file_load_error = ""
         self._virtual_metadata_apply_thread: VirtualFileMetadataApplyThread | None = None
+        self._virtual_metadata_apply_year = ""
+        self._virtual_metadata_apply_master_path = ""
+        self._virtual_metadata_pending_records: dict[str, tuple[str, Path, dict[str, Any]]] = {}
+        self._virtual_reconcile_thread: VirtualFileReconcileThread | None = None
+        self._virtual_reconcile_attempted_years: set[str] = set()
         self._duration_cache: dict[str, str] = {}
         self._audio_cache: dict[str, str] = {}
         self._audio_threads: list[AudioFetchThread] = []
@@ -445,6 +452,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
             self._start_audio_fetch(rows)
 
         self._append_virtual_file_rows(generation, folder_path)
+        self._maybe_start_virtual_reconciliation(generation, folder_path)
         self._sync_scrollbars()
         self.row_count_changed.emit(self.rowCount())
 
@@ -463,7 +471,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
         master_path: Path,
         current_relative_folder: str,
     ) -> None:
-        if record.get("status") not in {"pending", "conflict"}:
+        if record.get("status") not in {"pending", "conflict", "matched"}:
             return
 
         if self._virtual_file_folder_key(
@@ -495,15 +503,25 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 master_path / str(record.get("relative_folder", ""))
                 / str(record.get("filename", ""))
             )
-            status_text = (
-                "Conflicto de asociación"
-                if record.get("status") == "conflict"
-                else "Pendiente de recibir"
-            )
+            record_status = str(record.get("status", "pending"))
+            if record_status == "conflict":
+                status_text = "Conflicto de asociación"
+            elif record_status == "matched":
+                status_text = "Asociado al video real"
+            else:
+                status_text = "Pendiente de recibir"
             tooltip = (
                 f"ARCHIVO FICTICIO — {status_text}\n"
                 f"Ruta prevista: {expected_path}\n"
             )
+            matched_path = str(record.get("matched_path", "")).strip()
+            if matched_path:
+                tooltip += f"Video real: {master_path / matched_path}\n"
+            metadata_status = str(record.get("metadata_status", "pending"))
+            tooltip += f"Aplicación de metadatos: {metadata_status}\n"
+            metadata_error = str(record.get("metadata_error", "")).strip()
+            if metadata_error:
+                tooltip += f"Último error: {metadata_error.splitlines()[0]}\n"
             conflict_reason = str(record.get("conflict_reason", "")).strip()
             if conflict_reason:
                 tooltip += f"Motivo: {conflict_reason}\n"
@@ -602,6 +620,11 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 )
 
             if key == "filename":
+                if target.get("status") == "matched":
+                    raise ValueError(
+                        "Esta ficha ya está asociada a un video real. "
+                        "No se puede cambiar su nombre desde la reserva vinculada."
+                    )
                 new_filename = str(value).strip()
                 if any(
                     item.get("id") != record_id
@@ -630,6 +653,15 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 else:
                     metadata.pop(key, None)
                 target["metadata"] = metadata
+                if target.get("status") == "matched":
+                    applied_fields = [
+                        str(field)
+                        for field in target.get("metadata_applied_fields", [])
+                        if str(field) != key
+                    ]
+                    target["metadata_applied_fields"] = applied_fields
+                    target["metadata_status"] = "pending"
+                    target["metadata_error"] = ""
 
             save_virtual_files(
                 year,
@@ -670,10 +702,30 @@ class FileTableWidget(QtWidgets.QTableWidget):
         if conflict_reason:
             tooltip += f"Motivo: {conflict_reason}\n"
         tooltip += f"ID: {record_id}"
+        if target.get("status") == "matched":
+            tooltip = (
+                f"ARCHIVO FICTICIO — Asociado al video real\\n"
+                f"Video real: {master_path / str(target.get('matched_path', ''))}\\n"
+                f"Aplicación de metadatos: {target.get('metadata_status', 'pending')}\\n"
+                f"ID: {record_id}"
+            )
         for current_column in range(self.columnCount()):
             current_item = self.item(row, current_column)
             if current_item is not None:
                 current_item.setToolTip(tooltip)
+
+        if target.get("status") == "matched" and key != "filename":
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                [target],
+            )
+        elif key == "filename":
+            self._virtual_reconcile_attempted_years.discard(year)
+            self._maybe_start_virtual_reconciliation(
+                self._folder_load_generation,
+                self._current_folder,
+            )
         return True
 
     def _edit_virtual_file_cell(
@@ -1554,7 +1606,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
         return Path(filenames[-1]).stem
 
     def create_virtual_file(self) -> None:
-        """Create a pending virtual file from the current table folder."""
+        """Create a pending virtual file without discarding the dialog on validation errors."""
         try:
             year, master_path, relative_folder = self._virtual_file_context()
             virtual_records = list(
@@ -1581,79 +1633,106 @@ class FileTableWidget(QtWidgets.QTableWidget):
             ),
             parent=self,
         )
-        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            return
 
-        record = dialog.virtual_file_record()
-
-        try:
-            destination_folder = (
-                master_path / record["relative_folder"]
-            ).resolve()
+        while dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            record = dialog.virtual_file_record()
             try:
-                destination_folder.relative_to(master_path)
-            except ValueError as error:
-                raise ValueError(
-                    "La carpeta prevista sale del directorio master."
-                ) from error
+                destination_folder = (
+                    master_path / record["relative_folder"]
+                ).resolve()
+                try:
+                    destination_folder.relative_to(master_path)
+                except ValueError as error:
+                    raise ValueError(
+                        "La carpeta prevista sale del directorio master."
+                    ) from error
 
-            destination_path = destination_folder / record["filename"]
-            if destination_path.exists():
-                raise FileExistsError(
-                    "Ya existe un archivo real con ese nombre en la carpeta prevista."
+                destination_path = destination_folder / record["filename"]
+                if destination_path.exists():
+                    raise FileExistsError(
+                        "Ya existe un video real con ese nombre en la carpeta prevista. "
+                        "Corrige el nombre o cancela para trabajar con el archivo existente."
+                    )
+
+                stored = load_virtual_files(
+                    year,
+                    master_path=master_path,
                 )
-
-            stored = load_virtual_files(
-                year,
-                master_path=master_path,
-            )
-            records = list(stored["virtual_files"])
-            filename_key = record["filename"].casefold()
-            duplicate = next(
-                (
-                    existing
-                    for existing in records
-                    if existing["filename"].casefold() == filename_key
-                ),
-                None,
-            )
-            if duplicate is not None:
-                raise ValueError(
-                    "Ya existe un archivo ficticio con ese nombre en el año "
-                    f"{year}. Los nombres deben ser únicos para poder detectar "
-                    "el archivo real sin ambigüedad."
+                records = [dict(item) for item in stored["virtual_files"]]
+                filename_key = record["filename"].casefold()
+                duplicate = next(
+                    (
+                        existing
+                        for existing in records
+                        if str(existing.get("filename", "")).casefold()
+                        == filename_key
+                    ),
+                    None,
                 )
+                if duplicate is not None:
+                    duplicate_status = str(duplicate.get("status", "pending"))
+                    duplicate_location = str(
+                        duplicate.get("relative_folder", "") or "master"
+                    )
+                    raise ValueError(
+                        f"Ya existe una ficha ficticia con el nombre "
+                        f"'{record['filename']}' en {duplicate_location} "
+                        f"(estado: {duplicate_status}). "
+                        "No se cerró el diálogo: cambia el nombre para crear "
+                        "otra ficha o cancela y edita la fila ya existente."
+                    )
 
-            records.append(record)
-            markdown_path = save_virtual_files(
-                year,
-                records,
-                master_path=master_path,
+                records.append(record)
+                markdown_path = save_virtual_files(
+                    year,
+                    records,
+                    master_path=master_path,
+                )
+            except (ValueError, FileExistsError) as error:
+                QtWidgets.QMessageBox.warning(
+                    dialog,
+                    "No se puede crear la ficha ficticia",
+                    str(error),
+                )
+                dialog.filename_edit.setFocus()
+                dialog.filename_edit.selectAll()
+                continue
+            except Exception as error:
+                QtWidgets.QMessageBox.critical(
+                    dialog,
+                    "No se pudo guardar la ficha ficticia",
+                    (
+                        f"{error}\n\n"
+                        "El diálogo permanece abierto para que puedas corregir "
+                        "los datos o reintentar el guardado."
+                    ),
+                )
+                dialog.filename_edit.setFocus()
+                continue
+
+            self._append_virtual_file_record(
+                record,
+                master_path,
+                relative_folder,
             )
-        except Exception as error:
-            QtWidgets.QMessageBox.critical(
+            self._sync_scrollbars()
+            self.row_count_changed.emit(self.rowCount())
+            self._virtual_reconcile_attempted_years.discard(year)
+            self._maybe_start_virtual_reconciliation(
+                self._folder_load_generation,
+                self._current_folder,
+            )
+
+            QtWidgets.QMessageBox.information(
                 self,
-                "No se pudo crear el archivo ficticio",
-                str(error),
+                "Archivo ficticio creado",
+                (
+                    f"Se guardó '{record['filename']}' como archivo pendiente.\n\n"
+                    f"Documento: {markdown_path}"
+                ),
             )
             return
 
-        self._append_virtual_file_record(
-            record,
-            master_path,
-            relative_folder,
-        )
-        self._sync_scrollbars()
-        self.row_count_changed.emit(self.rowCount())
-
-        QtWidgets.QMessageBox.information(
-            self,
-            "Archivo ficticio creado",
-            (
-                f"Se guardó '{record['filename']}' como archivo pendiente.\n\n"
-                f"Documento: {markdown_path}"
-            ),
-        )
 
     def _start_virtual_metadata_application(
         self,
@@ -1662,40 +1741,67 @@ class FileTableWidget(QtWidgets.QTableWidget):
         records: list[dict[str, Any]],
     ) -> None:
         """Apply reserved metadata to newly matched files in a worker thread."""
-        active = [
-            dict(record)
-            for record in records
-            if record.get("status") == "matched"
-            and record.get("metadata_status", "pending")
-            not in {"applied", "unsupported"}
-        ]
-        if not active or (
-            self._virtual_metadata_apply_thread is not None
-            and self._virtual_metadata_apply_thread.isRunning()
-        ):
+        for record in records:
+            record_id = str(record.get("id", ""))
+            if (
+                not record_id
+                or record.get("status") != "matched"
+                or record.get("metadata_status", "pending")
+                in {"applied", "unsupported"}
+            ):
+                continue
+            self._virtual_metadata_pending_records[record_id] = (
+                str(year),
+                Path(master_path),
+                dict(record),
+            )
+
+        current = self._virtual_metadata_apply_thread
+        if current is not None and current.isRunning():
             return
 
+        pending = list(self._virtual_metadata_pending_records.values())
+        if not pending:
+            return
+
+        self._virtual_metadata_pending_records.clear()
+        active_year, active_master, _first_record = pending[0]
+        active = [
+            record
+            for queued_year, queued_master, record in pending
+            if queued_year == active_year
+            and os.path.normcase(str(queued_master)) == os.path.normcase(str(active_master))
+        ]
         worker = VirtualFileMetadataApplyThread(
-            year,
-            str(master_path),
+            active_year,
+            str(active_master),
             active,
             self,
         )
+        self._virtual_metadata_apply_year = active_year
+        self._virtual_metadata_apply_master_path = str(active_master)
         worker.progress.connect(self._on_virtual_metadata_apply_progress)
         worker.completed.connect(self._on_virtual_metadata_apply_completed)
+        worker.finished.connect(self._on_virtual_metadata_worker_finished)
         worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(
-            lambda current=worker: setattr(
-                self,
-                "_virtual_metadata_apply_thread",
-                None,
-            )
-            if self._virtual_metadata_apply_thread is current
-            else None
-        )
         self._virtual_metadata_apply_thread = worker
-        self.setEnabled(False)
         worker.start()
+
+    @QtCore.pyqtSlot()
+    def _on_virtual_metadata_worker_finished(self) -> None:
+        current = self.sender()
+        if self._virtual_metadata_apply_thread is current:
+            self._virtual_metadata_apply_thread = None
+            self._virtual_metadata_apply_year = ""
+            self._virtual_metadata_apply_master_path = ""
+        if self._virtual_metadata_pending_records:
+            queued = list(self._virtual_metadata_pending_records.values())
+            first_year, first_master, _record = queued[0]
+            self._start_virtual_metadata_application(
+                first_year,
+                first_master,
+                [record for _year, _master, record in queued],
+            )
 
     @QtCore.pyqtSlot(int, int, str)
     def _on_virtual_metadata_apply_progress(
@@ -1715,7 +1821,6 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
     @QtCore.pyqtSlot(object)
     def _on_virtual_metadata_apply_completed(self, report: object) -> None:
-        self.setEnabled(True)
         if not isinstance(report, dict):
             return
 
@@ -1735,10 +1840,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 absolute_path = Path(self._current_folder)
                 try:
                     absolute_path = (
-                        find_master_folder(
-                            self._selected_year_full(),
-                            base_root=config.BASE_INTERNAL_ROOT,
-                        ).resolve()
+                        Path(self._virtual_metadata_apply_master_path).resolve()
                         / relative_path
                     )
                     self.invalidate_folder(str(absolute_path.parent))
@@ -1762,23 +1864,297 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 filename = str(item.get("filename", "")).strip()
                 if reason:
                     details.append(f"{filename}: {reason}")
+                if category == "failed":
+                    error_traceback = str(item.get("traceback", "")).strip()
+                    if error_traceback:
+                        details.append(error_traceback)
 
-        if any(counts.values()):
-            if counts["partial"] or counts["blocked"] or counts["unsupported"] or counts["failed"]:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "Resultado de metadatos reservados",
-                    "\n".join(details),
+        has_issues = any(
+            counts[key]
+            for key in ("partial", "blocked", "unsupported", "failed")
+        )
+        if has_issues:
+            dialog = QtWidgets.QDialog(self)
+            dialog.setWindowTitle("Resultado de metadatos reservados")
+            dialog.setMinimumSize(760, 480)
+            layout = QtWidgets.QVBoxLayout(dialog)
+
+            summary = QtWidgets.QLabel(
+                "La ficha se conservó. Los campos que no pudieron aplicarse "
+                "siguen pendientes y pueden corregirse desde su fila."
+            )
+            summary.setWordWrap(True)
+            layout.addWidget(summary)
+
+            totals = QtWidgets.QLabel(" · ".join(details[:5]))
+            totals.setWordWrap(True)
+            layout.addWidget(totals)
+
+            detail_text = QtWidgets.QPlainTextEdit()
+            detail_text.setReadOnly(True)
+            detail_text.setPlainText("\n".join(details[5:]))
+            detail_text.setLineWrapMode(
+                QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap
+            )
+            layout.addWidget(detail_text, 1)
+
+            buttons = QtWidgets.QHBoxLayout()
+            buttons.addStretch(1)
+            copy_button = QtWidgets.QPushButton("Copiar detalles")
+            copy_button.clicked.connect(
+                lambda: QtWidgets.QApplication.clipboard().setText(
+                    detail_text.toPlainText()
                 )
-            else:
+            )
+            close_button = QtWidgets.QPushButton("Cerrar")
+            close_button.clicked.connect(dialog.accept)
+            buttons.addWidget(copy_button)
+            buttons.addWidget(close_button)
+            layout.addLayout(buttons)
+            dialog.exec()
+        elif any(counts.values()):
+            QtWidgets.QMessageBox.information(
+                self,
+                "Metadatos reservados aplicados",
+                "\n".join(details),
+            )
+
+    def _maybe_start_virtual_reconciliation(
+        self,
+        generation: int,
+        folder_path: str,
+    ) -> None:
+        """Run annual matching once in the background when a master folder opens."""
+        if (
+            generation != self._folder_load_generation
+            or folder_path != self._current_folder
+        ):
+            return
+
+        try:
+            year, master_path, _relative_folder = self._virtual_file_context()
+        except Exception:
+            return
+
+        if year in self._virtual_reconcile_attempted_years:
+            return
+
+        self._virtual_reconcile_attempted_years.add(year)
+        try:
+            stored = load_virtual_files(year, master_path=master_path)
+            records = [
+                dict(item)
+                for item in stored.get("virtual_files", [])
+                if isinstance(item, dict)
+            ]
+        except Exception as error:
+            self._virtual_reconcile_attempted_years.discard(year)
+            if self.progress_label is not None:
+                self.progress_label.setText(
+                    f"No se pudieron leer las fichas ficticias: {error}"
+                )
+            return
+
+        if not records:
+            return
+
+        matched_needing_application = [
+            record
+            for record in records
+            if record.get("status") == "matched"
+            and record.get("metadata_status", "pending")
+            not in {"applied", "unsupported"}
+        ]
+        has_unmatched_records = any(
+            record.get("status") in {"pending", "conflict"}
+            for record in records
+        )
+        if has_unmatched_records:
+            self._start_virtual_reconciliation_worker(
+                year,
+                master_path,
+                automatic=True,
+            )
+            return
+
+        self._refresh_virtual_file_rows(records, master_path)
+        if matched_needing_application:
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                matched_needing_application,
+            )
+
+    def _start_virtual_reconciliation_worker(
+        self,
+        year: str,
+        master_path: Path,
+        *,
+        automatic: bool,
+    ) -> None:
+        current = self._virtual_reconcile_thread
+        if current is not None and current.isRunning():
+            if not automatic:
                 QtWidgets.QMessageBox.information(
                     self,
-                    "Metadatos reservados aplicados",
-                    "\n".join(details),
+                    "Buscar videos reales",
+                    "La búsqueda anual ya está en curso.",
                 )
+            return
+
+        worker = VirtualFileReconcileThread(
+            year,
+            str(master_path),
+            str(config.BASE_INTERNAL_ROOT),
+            self,
+        )
+        worker._frameetude_automatic = automatic
+        worker.progress.connect(self._on_virtual_reconciliation_progress)
+        worker._frameetude_year = str(year)
+        worker.completed.connect(self._on_virtual_reconciliation_completed)
+        worker.finished.connect(
+            lambda current=worker: setattr(
+                self,
+                "_virtual_reconcile_thread",
+                None,
+            )
+            if self._virtual_reconcile_thread is current
+            else None
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._virtual_reconcile_thread = worker
+        if self.progress_label is not None:
+            self.progress_label.setText(
+                "Buscando asociaciones de archivos ficticios..."
+            )
+        worker.start()
+
+    @QtCore.pyqtSlot(str)
+    def _on_virtual_reconciliation_progress(self, message: str) -> None:
+        if self.progress_label is not None:
+            self.progress_label.setText(str(message))
+
+    def _refresh_virtual_file_rows(
+        self,
+        records: list[dict[str, Any]],
+        master_path: Path,
+    ) -> None:
+        """Refresh only synthetic rows, retaining physical rows and selection."""
+        current_folder = self._current_folder
+        if not current_folder:
+            return
+        try:
+            current_relative_folder = (
+                Path(current_folder).expanduser().resolve()
+                .relative_to(master_path.expanduser().resolve())
+                .as_posix()
+            )
+        except (OSError, ValueError):
+            return
+        if current_relative_folder == ".":
+            current_relative_folder = ""
+
+        for row in range(self.rowCount() - 1, -1, -1):
+            if self._is_virtual_file_row(row):
+                self.removeRow(row)
+        self._virtual_file_records.clear()
+
+        for record in records:
+            self._append_virtual_file_record(
+                dict(record),
+                master_path,
+                current_relative_folder,
+            )
+        self._sync_scrollbars()
+        self.row_count_changed.emit(self.rowCount())
+
+    @QtCore.pyqtSlot(object)
+    def _on_virtual_reconciliation_completed(self, result: object) -> None:
+        worker = self.sender()
+        automatic = bool(getattr(worker, "_frameetude_automatic", False))
+        worker_year = str(
+            getattr(worker, "_frameetude_year", self._selected_year_full())
+        )
+        if not isinstance(result, dict) or not result.get("ok"):
+            error = (
+                str(result.get("error", "La búsqueda no devolvió resultados."))
+                if isinstance(result, dict)
+                else "La búsqueda no devolvió resultados."
+            )
+            if automatic:
+                self._virtual_reconcile_attempted_years.discard(worker_year)
+                if self.progress_label is not None:
+                    self.progress_label.setText(
+                        f"No se pudo buscar asociaciones: {error}"
+                    )
+            else:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Búsqueda de archivos reales",
+                    error,
+                )
+            return
+
+        master_path = Path(str(result.get("master_path", "")))
+        records = [
+            dict(item)
+            for item in result.get("records", [])
+            if isinstance(item, dict)
+        ]
+        self._refresh_virtual_file_rows(records, master_path)
+
+        year = worker_year
+        active = [
+            record
+            for record in records
+            if record.get("status") == "matched"
+            and record.get("metadata_status", "pending")
+            not in {"applied", "unsupported"}
+        ]
+        if active:
+            self._start_virtual_metadata_application(
+                year,
+                master_path,
+                active,
+            )
+
+        report = result.get("report", {})
+        matched = len(report.get("matched", [])) if isinstance(report, dict) else 0
+        conflicts = len(report.get("conflicts", [])) if isinstance(report, dict) else 0
+        if self.progress_label is not None:
+            self.progress_label.setText(
+                f"Asociación anual: {matched} vinculados, {conflicts} conflictos."
+            )
+        if not automatic:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Búsqueda completada",
+                (
+                    f"Videos asociados: {matched}\n"
+                    f"Conflictos: {conflicts}\n"
+                    f"Fichas pendientes: {sum(1 for item in records if item.get('status') == 'pending')}"
+                ),
+            )
 
     def reconcile_virtual_files_now(self) -> None:
-        """Search the complete annual master for exact virtual-file matches."""
+        """Search the complete annual master asynchronously."""
+        try:
+            year, master_path, _relative_folder = self._virtual_file_context()
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Buscar videos reales",
+                str(error),
+            )
+            return
+
+        self._start_virtual_reconciliation_worker(
+            year,
+            master_path,
+            automatic=False,
+        )
+
+
         try:
             year, master_path, _relative_folder = self._virtual_file_context()
             inventory = scan_year_inventory(
@@ -1926,7 +2302,14 @@ class FileTableWidget(QtWidgets.QTableWidget):
 
                 if self._is_virtual_file_row(index.row()):
                     virtual_row = index.row()
-                    if logical_key != "audio":
+                    virtual_record = self._virtual_file_records.get(
+                        self._virtual_file_id_for_row(virtual_row),
+                        {},
+                    )
+                    if logical_key != "audio" and not (
+                        logical_key == "filename"
+                        and virtual_record.get("status") == "matched"
+                    ):
                         menu.addAction(
                             "Editar esta celda",
                             self.edit_current_cell,
@@ -2447,6 +2830,15 @@ class FileTableWidget(QtWidgets.QTableWidget):
                     metadata = dict(target.get("metadata", {}))
                     metadata.update(change["updates"])
                     target["metadata"] = metadata
+                    if target.get("status") == "matched":
+                        changed_keys = set(change["updates"])
+                        target["metadata_applied_fields"] = [
+                            str(key)
+                            for key in target.get("metadata_applied_fields", [])
+                            if str(key) not in changed_keys
+                        ]
+                        target["metadata_status"] = "pending"
+                        target["metadata_error"] = ""
                     updated_records[record_id] = dict(target)
 
                 save_virtual_files(
@@ -2470,6 +2862,12 @@ class FileTableWidget(QtWidgets.QTableWidget):
                     item = self.item(row, column) if column >= 0 else None
                     if item is not None:
                         item.setText(value)
+                if target.get("status") == "matched":
+                    self._start_virtual_metadata_application(
+                        year,
+                        master_path,
+                        [target],
+                    )
 
         if real_jobs:
             self._run_metadata_jobs(real_jobs)

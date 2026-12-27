@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+import traceback
 from pathlib import Path, PurePosixPath
 
 from PyQt6 import QtCore
@@ -9,10 +11,16 @@ from PyQt6 import QtCore
 from metadata_edit_lib import (
     COLUMN_TO_ATOM,
     COMMENT_KEYS,
+    MP4,
     comment_status_from_path,
+    comment_status_from_text,
+    is_valid_mp4_pair_value,
     save_mp4_updates,
 )
+from year_planner_inventory import scan_year_inventory
 from year_planner_storage import (
+    load_virtual_files,
+    reconcile_virtual_file_records,
     update_virtual_file_application_state,
     virtual_file_id_from_plan_path,
 )
@@ -103,6 +111,128 @@ def _stored_text(payload: dict[str, object], key: str) -> str:
     return str(value).strip()
 
 
+def _verify_mp4_updates(path: str, updates: dict[str, str]) -> None:
+    """Read the file again and ensure every requested MP4 tag was persisted."""
+    if MP4 is None:
+        raise RuntimeError("mutagen.mp4 no está disponible para verificar las etiquetas.")
+
+    media = MP4(path)
+    tags = media.tags or {}
+    missing: list[str] = []
+
+    for key in updates:
+        atom = COLUMN_TO_ATOM.get(key)
+        if atom is not None:
+            stored_values = tags.get(atom)
+            if not stored_values:
+                missing.append(key)
+            elif key in {"track", "disk"}:
+                value = str(updates[key]).strip()
+                parts = value.split("/", 1)
+                try:
+                    expected_pair = (
+                        int(parts[0].strip()),
+                        int(parts[1].strip()) if len(parts) > 1 else 0,
+                    )
+                    actual_pair = stored_values[0]
+                    if (
+                        int(actual_pair[0]) != expected_pair[0]
+                        or int(actual_pair[1]) != expected_pair[1]
+                    ):
+                        missing.append(key)
+                except (TypeError, ValueError, IndexError):
+                    missing.append(key)
+            continue
+
+        if key in COMMENT_KEYS:
+            status, raw_comment = comment_status_from_path(path)
+            if status != "ours":
+                missing.append(key)
+                continue
+            try:
+                payload = json.loads(raw_comment)
+            except (TypeError, ValueError):
+                missing.append(key)
+                continue
+            value = payload.get(key, "")
+            if isinstance(value, (list, tuple)):
+                present = any(str(part).strip() for part in value)
+            else:
+                present = bool(str(value or "").strip())
+            if not present:
+                missing.append(key)
+
+    if missing:
+        raise RuntimeError(
+            "El archivo se guardó, pero no se pudieron confirmar estas etiquetas: "
+            + ", ".join(sorted(set(missing)))
+        )
+
+
+class VirtualFileReconcileThread(QtCore.QThread):
+    """Scan one annual master and reconcile virtual-file links off the UI thread."""
+
+    progress = QtCore.pyqtSignal(str)
+    completed = QtCore.pyqtSignal(object)
+
+    def __init__(
+        self,
+        year: str,
+        master_path: str,
+        base_root: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.year = str(year)
+        self.master_path = str(Path(master_path).expanduser().resolve())
+        self.base_root = str(Path(base_root).expanduser().resolve())
+
+    def run(self) -> None:
+        try:
+            self.progress.emit("Leyendo el inventario anual...")
+            inventory = scan_year_inventory(
+                self.year,
+                base_root=self.base_root,
+            )
+            scanned_master = str(
+                Path(inventory["master_path"]).expanduser().resolve()
+            )
+            if os.path.normcase(scanned_master) != os.path.normcase(self.master_path):
+                raise RuntimeError(
+                    "El inventario resolvió otra carpeta master. "
+                    "No se modificó The_Year."
+                )
+
+            self.progress.emit("Comprobando asociaciones de archivos ficticios...")
+            report = reconcile_virtual_file_records(
+                self.year,
+                inventory["files"],
+                master_path=self.master_path,
+            )
+            stored = load_virtual_files(
+                self.year,
+                master_path=self.master_path,
+            )
+            self.completed.emit(
+                {
+                    "ok": True,
+                    "report": report,
+                    "records": stored["virtual_files"],
+                    "inventory_count": len(inventory["files"]),
+                    "master_path": self.master_path,
+                }
+            )
+        except Exception as error:
+            self.completed.emit(
+                {
+                    "ok": False,
+                    "error": str(error),
+                    "traceback": traceback.format_exc(),
+                    "master_path": self.master_path,
+                }
+            )
+
+
 class VirtualFileMetadataApplyThread(QtCore.QThread):
     """
     Apply only populated fields from associated virtual-file records.
@@ -183,7 +313,14 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
         comment_field_keys = set(COMMENT_KEYS) - {
             "_planner_after_of_episode"
         }
-        supported_field_keys = set(COLUMN_TO_ATOM) | comment_field_keys
+        # Estimated duration is display-only. Keep it in the virtual record,
+        # but never treat it as an MP4 metadata atom or an unsupported field.
+        display_only_field_keys = {"duration"}
+        supported_field_keys = (
+            set(COLUMN_TO_ATOM)
+            | comment_field_keys
+            | display_only_field_keys
+        )
 
         for index, requested_record in enumerate(self.records, start=1):
             if self.isInterruptionRequested():
@@ -287,7 +424,11 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                     remaining = {
                         str(key): str(value).strip()
                         for key, value in metadata.items()
-                        if str(value).strip() and str(key) not in applied_set
+                        if (
+                            str(value).strip()
+                            and str(key) not in applied_set
+                            and str(key) not in display_only_field_keys
+                        )
                     }
                     if not remaining:
                         self._persist_state(
@@ -338,28 +479,52 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                         if key in comment_field_keys
                     }
 
-                    blocked_comment_fields: list[str] = []
+                    blocked_fields: list[str] = []
+                    invalid_pair_fields = sorted(
+                        key
+                        for key in ("track", "disk")
+                        if key in normal_updates
+                        and not is_valid_mp4_pair_value(normal_updates[key])
+                    )
+                    for key in invalid_pair_fields:
+                        normal_updates.pop(key, None)
+                    blocked_fields.extend(invalid_pair_fields)
+
                     if comment_updates:
                         comment_status, _raw_comment = comment_status_from_path(
                             str(path)
                         )
                         if comment_status == "foreign":
-                            blocked_comment_fields = sorted(comment_updates)
+                            blocked_fields.extend(sorted(comment_updates))
                             comment_updates = {}
 
                     updates = {**normal_updates, **comment_updates}
                     if updates:
+                        # Use FrameEtude's existing metadata writer directly.
+                        # A second full-sized copy of every video made metadata
+                        # recovery unnecessarily slow, especially for large files.
                         save_mp4_updates(str(path), updates)
+                        _verify_mp4_updates(str(path), updates)
                         applied_fields = list(
                             dict.fromkeys(applied_fields + sorted(updates))
                         )
 
-                    if blocked_comment_fields:
-                        reason = (
-                            "Se conservaron los comentarios ajenos a FrameEtude. "
-                            "Campos de comentarios pendientes: "
-                            + ", ".join(blocked_comment_fields)
-                        )
+                    if blocked_fields:
+                        reason_parts = []
+                        if invalid_pair_fields:
+                            reason_parts.append(
+                                "Valores inválidos para: "
+                                + ", ".join(invalid_pair_fields)
+                                + ". Corrige esos campos en la ficha ficticia."
+                            )
+                        if comment_updates == {} and any(
+                            key not in invalid_pair_fields
+                            for key in blocked_fields
+                        ):
+                            reason_parts.append(
+                                "Se conservaron los comentarios ajenos a FrameEtude."
+                            )
+                        reason = " ".join(reason_parts)
                         next_status = "partial" if applied_fields else "blocked"
                         report_key = next_status
                     else:
@@ -385,6 +550,10 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                     )
                 except Exception as error:
                     reason = str(error)
+                    error_traceback = traceback.format_exc()
+                    stored_error = (
+                        f"{reason}\n\nTraceback:\n{error_traceback}"
+                    )
                     try:
                         current_record = self._load_current_record(record_id)
                         current_applied = [
@@ -397,7 +566,7 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                             record_id,
                             "failed",
                             current_applied,
-                            reason,
+                            stored_error,
                         )
                     except Exception as persist_error:
                         reason += (
@@ -409,6 +578,7 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                             "filename": requested_filename,
                             "path": str(requested_record.get("matched_path", "")),
                             "reason": reason,
+                            "traceback": error_traceback,
                         }
                     )
             finally:
