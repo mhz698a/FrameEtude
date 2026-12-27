@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tempfile
 import threading
+import traceback
 from pathlib import Path, PurePosixPath
 
 from PyQt6 import QtCore
@@ -103,6 +107,45 @@ def _stored_text(payload: dict[str, object], key: str) -> str:
     return str(value).strip()
 
 
+def _save_mp4_updates_transactionally(
+    path: str,
+    updates: dict[str, object],
+) -> str:
+    """
+    Apply metadata to a same-directory copy and atomically replace the source.
+
+    A Mutagen write failure therefore leaves the original video untouched.
+    """
+    source = Path(path).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{source.stem}.frameetude-",
+        suffix=source.suffix,
+        dir=source.parent,
+    )
+    os.close(descriptor)
+    temporary = Path(temporary_name)
+
+    try:
+        shutil.copy2(source, temporary)
+        saved_path = Path(save_mp4_updates(str(temporary), updates)).resolve()
+        if os.path.normcase(str(saved_path)) != os.path.normcase(str(temporary.resolve())):
+            raise RuntimeError(
+                "La escritura temporal intentó cambiar el nombre del video. "
+                "Se canceló el reemplazo del original."
+            )
+
+        os.replace(temporary, source)
+        return str(source)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 class VirtualFileMetadataApplyThread(QtCore.QThread):
     """
     Apply only populated fields from associated virtual-file records.
@@ -183,7 +226,14 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
         comment_field_keys = set(COMMENT_KEYS) - {
             "_planner_after_of_episode"
         }
-        supported_field_keys = set(COLUMN_TO_ATOM) | comment_field_keys
+        # Estimated duration is display-only. Keep it in the virtual record,
+        # but never treat it as an MP4 metadata atom or an unsupported field.
+        display_only_field_keys = {"duration"}
+        supported_field_keys = (
+            set(COLUMN_TO_ATOM)
+            | comment_field_keys
+            | display_only_field_keys
+        )
 
         for index, requested_record in enumerate(self.records, start=1):
             if self.isInterruptionRequested():
@@ -287,7 +337,11 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                     remaining = {
                         str(key): str(value).strip()
                         for key, value in metadata.items()
-                        if str(value).strip() and str(key) not in applied_set
+                        if (
+                            str(value).strip()
+                            and str(key) not in applied_set
+                            and str(key) not in display_only_field_keys
+                        )
                     }
                     if not remaining:
                         self._persist_state(
@@ -349,7 +403,7 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
 
                     updates = {**normal_updates, **comment_updates}
                     if updates:
-                        save_mp4_updates(str(path), updates)
+                        _save_mp4_updates_transactionally(str(path), updates)
                         applied_fields = list(
                             dict.fromkeys(applied_fields + sorted(updates))
                         )
@@ -385,6 +439,10 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                     )
                 except Exception as error:
                     reason = str(error)
+                    error_traceback = traceback.format_exc()
+                    stored_error = (
+                        f"{reason}\\n\\nTraceback:\\n{error_traceback}"
+                    )
                     try:
                         current_record = self._load_current_record(record_id)
                         current_applied = [
@@ -397,7 +455,7 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                             record_id,
                             "failed",
                             current_applied,
-                            reason,
+                            stored_error,
                         )
                     except Exception as persist_error:
                         reason += (
@@ -409,6 +467,7 @@ class VirtualFileMetadataApplyThread(QtCore.QThread):
                             "filename": requested_filename,
                             "path": str(requested_record.get("matched_path", "")),
                             "reason": reason,
+                            "traceback": error_traceback,
                         }
                     )
             finally:
