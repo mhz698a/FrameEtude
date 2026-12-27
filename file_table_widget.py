@@ -1598,7 +1598,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
         return Path(filenames[-1]).stem
 
     def create_virtual_file(self) -> None:
-        """Create a pending virtual file from the current table folder."""
+        """Create a pending virtual file without discarding the dialog on validation errors."""
         try:
             year, master_path, relative_folder = self._virtual_file_context()
             virtual_records = list(
@@ -1625,79 +1625,101 @@ class FileTableWidget(QtWidgets.QTableWidget):
             ),
             parent=self,
         )
-        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            return
 
-        record = dialog.virtual_file_record()
-
-        try:
-            destination_folder = (
-                master_path / record["relative_folder"]
-            ).resolve()
+        while dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            record = dialog.virtual_file_record()
             try:
-                destination_folder.relative_to(master_path)
-            except ValueError as error:
-                raise ValueError(
-                    "La carpeta prevista sale del directorio master."
-                ) from error
+                destination_folder = (
+                    master_path / record["relative_folder"]
+                ).resolve()
+                try:
+                    destination_folder.relative_to(master_path)
+                except ValueError as error:
+                    raise ValueError(
+                        "La carpeta prevista sale del directorio master."
+                    ) from error
 
-            destination_path = destination_folder / record["filename"]
-            if destination_path.exists():
-                raise FileExistsError(
-                    "Ya existe un archivo real con ese nombre en la carpeta prevista."
+                destination_path = destination_folder / record["filename"]
+                if destination_path.exists():
+                    raise FileExistsError(
+                        "Ya existe un video real con ese nombre en la carpeta prevista. "
+                        "Corrige el nombre o cancela para trabajar con el archivo existente."
+                    )
+
+                stored = load_virtual_files(
+                    year,
+                    master_path=master_path,
                 )
-
-            stored = load_virtual_files(
-                year,
-                master_path=master_path,
-            )
-            records = list(stored["virtual_files"])
-            filename_key = record["filename"].casefold()
-            duplicate = next(
-                (
-                    existing
-                    for existing in records
-                    if existing["filename"].casefold() == filename_key
-                ),
-                None,
-            )
-            if duplicate is not None:
-                raise ValueError(
-                    "Ya existe un archivo ficticio con ese nombre en el año "
-                    f"{year}. Los nombres deben ser únicos para poder detectar "
-                    "el archivo real sin ambigüedad."
+                records = [dict(item) for item in stored["virtual_files"]]
+                filename_key = record["filename"].casefold()
+                duplicate = next(
+                    (
+                        existing
+                        for existing in records
+                        if str(existing.get("filename", "")).casefold()
+                        == filename_key
+                    ),
+                    None,
                 )
+                if duplicate is not None:
+                    duplicate_status = str(duplicate.get("status", "pending"))
+                    duplicate_location = str(
+                        duplicate.get("relative_folder", "") or "master"
+                    )
+                    raise ValueError(
+                        f"Ya existe una ficha ficticia con el nombre "
+                        f"'{record['filename']}' en {duplicate_location} "
+                        f"(estado: {duplicate_status}). "
+                        "No se cerró el diálogo: cambia el nombre para crear "
+                        "otra ficha o cancela y edita la fila ya existente."
+                    )
 
-            records.append(record)
-            markdown_path = save_virtual_files(
-                year,
-                records,
-                master_path=master_path,
+                records.append(record)
+                markdown_path = save_virtual_files(
+                    year,
+                    records,
+                    master_path=master_path,
+                )
+            except (ValueError, FileExistsError) as error:
+                QtWidgets.QMessageBox.warning(
+                    dialog,
+                    "No se puede crear la ficha ficticia",
+                    str(error),
+                )
+                dialog.filename_edit.setFocus()
+                dialog.filename_edit.selectAll()
+                continue
+            except Exception as error:
+                QtWidgets.QMessageBox.critical(
+                    dialog,
+                    "No se pudo guardar la ficha ficticia",
+                    (
+                        f"{error}\n\n"
+                        "El diálogo permanece abierto para que puedas corregir "
+                        "los datos o reintentar el guardado."
+                    ),
+                )
+                dialog.filename_edit.setFocus()
+                continue
+
+            self._append_virtual_file_record(
+                record,
+                master_path,
+                relative_folder,
             )
-        except Exception as error:
-            QtWidgets.QMessageBox.critical(
+            self._sync_scrollbars()
+            self.row_count_changed.emit(self.rowCount())
+
+            QtWidgets.QMessageBox.information(
                 self,
-                "No se pudo crear el archivo ficticio",
-                str(error),
+                "Archivo ficticio creado",
+                (
+                    f"Se guardó '{record['filename']}' como archivo pendiente.\n\n"
+                    f"Documento: {markdown_path}"
+                ),
             )
             return
 
-        self._append_virtual_file_record(
-            record,
-            master_path,
-            relative_folder,
-        )
-        self._sync_scrollbars()
-        self.row_count_changed.emit(self.rowCount())
-
-        QtWidgets.QMessageBox.information(
-            self,
-            "Archivo ficticio creado",
-            (
-                f"Se guardó '{record['filename']}' como archivo pendiente.\n\n"
-                f"Documento: {markdown_path}"
-            ),
-        )
 
     def _start_virtual_metadata_application(
         self,
