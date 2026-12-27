@@ -127,6 +127,8 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._virtual_file_records: dict[str, dict[str, Any]] = {}
         self._virtual_file_load_error = ""
         self._virtual_metadata_apply_thread: VirtualFileMetadataApplyThread | None = None
+        self._virtual_metadata_apply_year = ""
+        self._virtual_metadata_apply_master_path = ""
         self._virtual_metadata_pending_records: dict[str, tuple[str, Path, dict[str, Any]]] = {}
         self._virtual_reconcile_thread: VirtualFileReconcileThread | None = None
         self._virtual_reconcile_attempted_years: set[str] = set()
@@ -1777,6 +1779,8 @@ class FileTableWidget(QtWidgets.QTableWidget):
             active,
             self,
         )
+        self._virtual_metadata_apply_year = active_year
+        self._virtual_metadata_apply_master_path = str(active_master)
         worker.progress.connect(self._on_virtual_metadata_apply_progress)
         worker.completed.connect(self._on_virtual_metadata_apply_completed)
         worker.finished.connect(self._on_virtual_metadata_worker_finished)
@@ -1789,6 +1793,8 @@ class FileTableWidget(QtWidgets.QTableWidget):
         current = self.sender()
         if self._virtual_metadata_apply_thread is current:
             self._virtual_metadata_apply_thread = None
+            self._virtual_metadata_apply_year = ""
+            self._virtual_metadata_apply_master_path = ""
         if self._virtual_metadata_pending_records:
             queued = list(self._virtual_metadata_pending_records.values())
             first_year, first_master, _record = queued[0]
@@ -1835,10 +1841,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 absolute_path = Path(self._current_folder)
                 try:
                     absolute_path = (
-                        find_master_folder(
-                            self._selected_year_full(),
-                            base_root=config.BASE_INTERNAL_ROOT,
-                        ).resolve()
+                        Path(self._virtual_metadata_apply_master_path).resolve()
                         / relative_path
                     )
                     self.invalidate_folder(str(absolute_path.parent))
@@ -1972,10 +1975,8 @@ class FileTableWidget(QtWidgets.QTableWidget):
         )
         worker._frameetude_automatic = automatic
         worker.progress.connect(self._on_virtual_reconciliation_progress)
-        worker.completed.connect(
-            lambda result, current=worker:
-                self._on_virtual_reconciliation_completed(current, result)
-        )
+        worker._frameetude_year = str(year)
+        worker.completed.connect(self._on_virtual_reconciliation_completed)
         worker.finished.connect(
             lambda current=worker: setattr(
                 self,
@@ -2032,12 +2033,13 @@ class FileTableWidget(QtWidgets.QTableWidget):
         self._sync_scrollbars()
         self.row_count_changed.emit(self.rowCount())
 
-    def _on_virtual_reconciliation_completed(
-        self,
-        worker: VirtualFileReconcileThread,
-        result: object,
-    ) -> None:
+    @QtCore.pyqtSlot(object)
+    def _on_virtual_reconciliation_completed(self, result: object) -> None:
+        worker = self.sender()
         automatic = bool(getattr(worker, "_frameetude_automatic", False))
+        worker_year = str(
+            getattr(worker, "_frameetude_year", self._selected_year_full())
+        )
         if not isinstance(result, dict) or not result.get("ok"):
             error = (
                 str(result.get("error", "La búsqueda no devolvió resultados."))
@@ -2045,9 +2047,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
                 else "La búsqueda no devolvió resultados."
             )
             if automatic:
-                self._virtual_reconcile_attempted_years.discard(
-                    self._selected_year_full()
-                )
+                self._virtual_reconcile_attempted_years.discard(worker_year)
                 if self.progress_label is not None:
                     self.progress_label.setText(
                         f"No se pudo buscar asociaciones: {error}"
@@ -2068,7 +2068,7 @@ class FileTableWidget(QtWidgets.QTableWidget):
         ]
         self._refresh_virtual_file_rows(records, master_path)
 
-        year = self._selected_year_full()
+        year = worker_year
         active = [
             record
             for record in records
